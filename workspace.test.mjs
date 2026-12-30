@@ -78,3 +78,77 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
   const {turnPrompt}=await import('./team.mjs')
   for(let i=0;i<7;i++)assert.equal(JSON.parse(turnPrompt(job,i)[1]).선행자료.length,[0,0,0,3,3,3,6][i])
 })
+
+import {tickets} from './handoff.mjs'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
+test('scoped bridge reads one prompt, expires, rejects reuse and preserves wait across restart',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'workspace-'))
+ const path=join(dir,'test.sqlite')
+ let server
+ t.after(async()=>{if(server.listening)await new Promise(r=>server.close(r));rmSync(dir,{recursive:true,force:true})})
+ async function start(){
+   server=workspace({path,client:()=>({models:async()=>[]})})
+   server.listen(0,'127.0.0.1')
+   await once(server,'listening')
+   return 'http://127.0.0.1:'+server.address().port
+ }
+ let url=await start()
+ const post=(route,data,key)=>fetch(url+route,{method:'POST',headers:{'content-type':'application/json',...(key?{authorization:'Bearer '+key}:{origin:url})},body:JSON.stringify(data)})
+ const get=async()=>(await (await fetch(url+'/jobs')).json())[0]
+ const team=manualTeam.map((s,i)=>({...s,role:'단계 '+i,profile:'전문 분야 '+i}))
+ const {id}=await (await post('/jobs',{...sample,team})).json()
+ const {turn}= (await get()).wait
+ const issue=async()=> (await post('/ticket',{id,turn})).json()
+ const {key}=await issue()
+ assert.equal((await post('/turn',{id,action:'read'},'wrong')).status,403)
+ const data=await (await post('/turn',{id,action:'read'},key)).json()
+ assert.deepEqual(Object.keys(data),['prompt'])
+ assert.match(data.prompt,/전문 분야 0/)
+ await new Promise(r=>server.close(r))
+ url=await start()
+ assert.equal((await get()).wait.turn,turn)
+ assert.equal((await post('/turn',{id,action:'read'},key)).status,403)
+ const next=await issue()
+ const reply=()=>post('/turn',{id,action:'reply',text:'검토 완료'},next.key)
+ assert.equal((await reply()).status,200)
+ assert.equal((await reply()).status,403)
+ assert.equal((await post('/jobs',{reply:id,turn,text:'다시'})).status,409)
+ for(const text of ['조사','최종']){
+   const wait=(await get()).wait
+   assert.match(wait.prompt,/검토 완료/)
+   assert.equal((await post('/jobs',{reply:id,turn:wait.turn,text})).status,200)
+ }
+ assert.equal((await get()).output,'최종')
+ let time=0
+ const tokens=tickets(()=>time),job={id,wait:{turn}}
+ const bearer='Bearer '+tokens.issue(job).key
+ time=600001
+ assert.equal(tokens.lookup(job,bearer),null)
+})
+test('two debate rounds pause for user instructions and resume without duplicate turns',async t=>{
+ const {post,list,stats}=await harness(t)
+ const {id}=await (await post({...sample,team:members,mode:'debate',pause:true,rounds:2})).json()
+ for(const n of [3,6]){
+  const [job]=await list()
+  assert.equal(job.wait.index,n)
+  assert.equal(stats.local,n)
+  assert.equal((await post({reply:id,turn:job.wait.turn,text:'비용도 비교해줘'})).status,200)
+ }
+ const [job]=await list()
+ assert.equal(job.output,'완성')
+ assert.equal(job.team.length,10)
+ assert.equal(stats.local,10)
+ assert.equal(stats.reviews,0)
+})
+
+test('custom agent profile and original counts survive handoff',async()=>{
+ const {turnPrompt,makePlan}=await import('./team.mjs')
+ const team=makePlan(members.map(s=>({...s,profile:'기획 전문가',role:'기획'})),false)
+ team[0].text='요약'
+ const [guide,input]=turnPrompt({team,input:'설문 50명 중 13명이 동의했다.'},1)
+ assert.match(guide,/기획 전문가/)
+ assert.match(JSON.parse(input).원문수치[0],/전체 인원은 50명.*13명은 일부/)
+})

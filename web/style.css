@@ -20,3 +20,17 @@ textarea{height:99px}
 .member:first-child{border-top:none}
 article p+small{display:block;margin:12px 0 0;color:#137762}
 @media(max-width:620px){#modes button{padding:7px 12px}.hero{height:148px;padding-top:18px;background-size:auto 100%}.member{padding:9px;grid-template-columns:1fr 1fr}.member select:last-child{grid-column:span 2}textarea{height:112px}}
+dialog:has(fieldset){width:min(540px,95vw);max-height:90dvh}
+fieldset{border:1px solid #d8e7e2;border-radius:12px;margin:14px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:14px;min-width:0}
+fieldset legend{color:#087762;font-weight:650}
+dialog fieldset input{margin:0;min-width:0;padding:9px}
+fieldset input:last-child{grid-column:span 2}
+.member strong{overflow-wrap:anywhere}
+#teamTools,#debateOptions{margin:12px 0;flex-wrap:wrap;color:#386b60;font-size:13px}
+#teamTools button{border:1px solid #d1e1db}
+.handlinks{flex-wrap:wrap;margin-bottom:14px}
+.handlinks a{color:#096750}
+article textarea{padding:12px;border-radius:10px;background:white;border:1px solid #cfddd8;margin-top:12px;font-size:14px;outline-color:#087762}
+article textarea:read-only{height:145px}
+details{border-block:1px solid #d1e1db;padding:12px 0;margin:16px 0}
+summary{cursor:pointer;color:#087762;font-weight:650}

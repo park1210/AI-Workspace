@@ -14,18 +14,39 @@ const prompts=[
 ]
 const assets=new Map([['/','index.html'],['/style.css','style.css'],['/ui.js','ui.js'],['/ridge.svg','ridge.svg']])
 const types={html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg+xml'}
-import {makePlan,turnPrompt} from './team.mjs'
+import {makePlan,turnPrompt,validTeam,external} from './team.mjs'
+import {tickets} from './handoff.mjs'
 export function workspace({path=':memory:',client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
   db.exec(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT, input TEXT, reviewer TEXT, writer TEXT,
     created INTEGER, review TEXT, output TEXT, error TEXT)`)
   const columns=db.prepare('PRAGMA table_info(jobs)').all()
-  for(const name of ['team','device','metrics']){
+  const grants=tickets()
+  for(const name of ['team','device','metrics','waiting']){
     if(!columns.some(c=>c.name===name)) db.exec('ALTER TABLE jobs ADD COLUMN '+name+' TEXT')
   }
-  const unpack=j=>j && ({...j,team:JSON.parse(j.team),metrics:JSON.parse(j.metrics)||[]})
+  const unpack=j=>j && ({...j,wait:JSON.parse(j.waiting),waiting:undefined,team:JSON.parse(j.team),metrics:JSON.parse(j.metrics)||[]})
   let busy=false
   const find=id=>unpack(db.prepare('SELECT * FROM jobs WHERE id=?').get(id))
+  function respond(job,turn,text,source){
+    if(!job?.wait||job.wait.turn!==turn||typeof text!=='string'||!text.trim()||
+      text.length>(job.wait.kind==='note'?400:6000))return false
+    const step=job.team[job.wait.index]
+    if(job.wait.kind==='note'){
+      step.note=text.trim()
+      step.ask=false
+    }else{
+      step.text=text.trim()
+      step.source=source
+    }
+    const done=job.team.at(-1).text
+    const ok=db.prepare('UPDATE jobs SET team=?, waiting=NULL, output=? WHERE id=? AND waiting=?')
+      .run(JSON.stringify(job.team),done||null,job.id,JSON.stringify(job.wait))
+    if(!ok.changes)return false
+    grants.revoke(job.id)
+    if(!done)void processJob(find(job.id))
+    return true
+  }
   async function processJob(job){
     busy=true
     try{
@@ -36,7 +57,15 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
       if(job.team){
         for(const [i,step] of job.team.entries()){
           if(step.text)continue
+          if(step.ask||step.model===external){
+            const wait={index:i,turn:randomUUID(),kind:step.ask?'note':'external',
+              prompt:step.ask?'':turnPrompt(job,i).join('\n\n')}
+            db.prepare('UPDATE jobs SET waiting=? WHERE id=?').run(JSON.stringify(wait),job.id)
+            return
+          }
+          const before=job.metrics.length
           step.text=await local(step.model).generate(...turnPrompt(job,i))
+          if(job.metrics.length>before)step.stat=job.metrics.at(-1)
           db.prepare('UPDATE jobs SET team=?,output=? WHERE id=?').run(
             JSON.stringify(job.team),i===job.team.length-1?step.text:null,job.id)
         }
@@ -76,36 +105,53 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
         return send({models,gemini:usage(),running:running||[]})
       }
       if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(unpack))
-      if(req.method!=='POST'||url!=='/jobs')return fail('찾을 수 없습니다.',404)
-      if(req.headers.origin!=='http://'+host || req.headers['content-type']!=='application/json')return fail('접근 거부',403)
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn'].includes(url))return fail('찾을 수 없습니다.',404)
+      if((url==='/turn'?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/ticket'){
+        const job=find(body.id)
+        if(!job?.wait||job.wait.kind!=='external'||job.wait.turn!==body.turn)return fail('대기 중인 단계가 아닙니다.')
+        if(body.revoke){grants.revoke(job.id);return send({revoked:true})}
+        return send(grants.issue(job))
+      }
+      if(url==='/turn'){
+        const job=find(body.id)
+        const grant=grants.lookup(job,req.headers.authorization)
+        if(!grant)return fail('만료되었거나 유효하지 않은 연결입니다.',403)
+        if(body.action==='read')return send({prompt:job.wait.prompt})
+        if(body.action!=='reply'||busy)return fail('응답을 받을 수 없습니다.',409)
+        if(!respond(job,grant.turn,body.text,'로컬 연결'))return fail('응답을 확인하세요.')
+        return send({accepted:true})
+      }
       if(busy)return fail('진행 중인 작업이 있습니다.',409)
+      if(body.reply){
+        if(!respond(find(body.reply),body.turn,body.text,'직접 입력'))return fail('이미 처리된 단계이거나 입력이 올바르지 않습니다.',409)
+        return send({id:body.reply})
+      }
       const job=body.resume?find(body.resume):body
       if(body.resume && (!(job?.review||job?.team)||job.output||!job.error))return fail('재개할 수 없습니다.')
       if(!body.resume && (body.review || body.output || body.error))return fail('요청 형식 오류')
       const device=body.device??job.device??'auto'
       if(!['auto','cpu'].includes(device))return fail('실행 장치를 확인하세요.')
       const team=job.team
-      if(team && !body.resume && (!Array.isArray(team)||team.length!==3||
-        team.some(s=>!['피클','Dots','뮤즈'].includes(s?.agent)||(!body.resume&&s.text))||
-        new Set(team.map(s=>s.agent)).size!==3))return fail('담당자는 한 명씩 지정하세요.')
+      if(team && !body.resume && (!validTeam(team)||![1,2,3].includes(body.rounds??1)))return fail('담당자 이름, 역할, 토론 횟수를 확인하세요.')
       const {project,input}=job
       const reviewer=team?team[0].model:job.reviewer
       const writer=team?team[2].model:job.writer
       if(![project,input,reviewer,writer].every(v=>typeof v==='string'&&v.trim())||project.length>40||input.length>2000)return fail('입력 길이를 확인하세요.')
       if(!body.resume && reviewer==='Gemini' && (body.consent!==true||!usage().configured||usage().used>=usage().limit))return fail('Gemini 키, 동의, 한도를 확인하세요.')
       const models=await client().models().catch(()=>[])
-      if(team && team.some(s=>!models.includes(s.model)))return fail('팀 작업은 설치된 로컬 모델만 지원합니다.')
-      if(!models.includes(writer)||(!body.resume && reviewer!=='Gemini'&&!models.includes(reviewer)))return fail('Ollama 앱과 설치 모델을 확인하세요.')
+      if(team && team.some(s=>!s.text&&s.model!==external&&!models.includes(s.model)))return fail('설치 모델 또는 외부 인계를 선택하세요.')
+      if(!team&&(!models.includes(writer)||(!body.resume && reviewer!=='Gemini'&&!models.includes(reviewer))))return fail('Ollama 앱과 설치 모델을 확인하세요.')
       if(busy)return fail('진행 중인 작업이 있습니다.',409)
       const id=body.resume||randomUUID()
       if(body.resume){
         if(!db.prepare('UPDATE jobs SET error=NULL,device=? WHERE id=? AND error IS NOT NULL AND output IS NULL').run(device,id).changes)return fail('이미 처리한 요청입니다.')
       }else{
-        const assignment=team?makePlan(team,body.mode==='debate'):null
+        const assignment=team?makePlan(team,body.mode==='debate',body.rounds??1,body.pause===true):null
         db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device) VALUES(?,?,?,?,?,?,?,?)')
           .run(id,project.trim(),input,reviewer,writer,Date.now(),JSON.stringify(assignment),device)
       }
@@ -113,7 +159,7 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
       send({id},202)
     }catch(e){fail('요청을 처리하지 못했습니다.',e instanceof SyntaxError?400:500)}
   })
-  server.on('listening',()=>db.exec("UPDATE jobs SET error='서버가 중단됐습니다.' WHERE output IS NULL AND error IS NULL"))
+  server.on('listening',()=>db.exec("UPDATE jobs SET error='서버가 중단됐습니다.' WHERE output IS NULL AND error IS NULL AND waiting IS NULL"))
   server.on('close',()=>db.close())
   return server
 }
