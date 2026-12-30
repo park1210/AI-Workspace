@@ -1,0 +1,16 @@
+node_modules/
+exchange-*/
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.pem
+*.key
+credentials*.json
+client_secret*.json
+service-account*.json
+token*.json
+secrets/

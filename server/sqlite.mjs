@@ -13,7 +13,7 @@ export class SQLiteDatabase {
     const probe = this.sqlite.prepare('SELECT 1');
     if (typeof probe.columns !== 'function') {
       this.sqlite.close();
-      throw new Error(`node:sqlite StatementSync.columns() is unavailable in ${process.version}. AgentPeerChat's server needs Node.js >= 22.15 (Node 24 LTS recommended).`);
+      throw new Error(`node:sqlite StatementSync.columns() is unavailable in ${process.version}. Use Node.js 24 LTS or run node start.mjs.`);
     }
   }
   prepare(sql) { return new Statement(this, sql); }
