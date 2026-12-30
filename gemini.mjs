@@ -5,8 +5,20 @@ import { parseEnv } from 'node:util'
 const model = 'gemini-3.1-flash-lite'
 const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent'
 
+function getKey() {
+  return process.env.GEMINI_API_KEY || (existsSync('.env') && parseEnv(readFileSync('.env', 'utf8')).GEMINI_API_KEY)
+}
+export function geminiStatus() {
+  let used=0
+  if (existsSync('.local/usage.sqlite')) {
+    const db=new DatabaseSync('.local/usage.sqlite',{readOnly:true})
+    try { used=db.prepare("SELECT count(*) n FROM calls WHERE at >= date('now')").get().n }
+    finally { db.close() }
+  }
+  return {configured:Boolean(getKey()),used,limit:5,model}
+}
 export function localGemini() {
-  const key = process.env.GEMINI_API_KEY || (existsSync('.env') && parseEnv(readFileSync('.env', 'utf8')).GEMINI_API_KEY)
+  const key = getKey()
   if (!key) throw Error('.env에 GEMINI_API_KEY를 설정하세요. 요청을 보내지 않았습니다.')
   mkdirSync('.local', { recursive: true })
   return gemini({ key, database: '.local/usage.sqlite' })
@@ -15,7 +27,7 @@ export function localGemini() {
 // Provider interface: review(excerpt) returns feedback text. Only the relay handles identities.
 export function gemini({key, database, request = fetch}) {
   return {
-    async review(excerpt) {
+    async review(excerpt, instruction='다음 학습 초안에 보완할 점 하나를 한국어 한 문장으로 제안하세요.') {
       if (!key || typeof excerpt !== 'string' || !excerpt.trim() || excerpt.length > 2000)
         throw Error('키 또는 검토 내용이 올바르지 않습니다.')
       const db = new DatabaseSync(database)
@@ -35,7 +47,7 @@ export function gemini({key, database, request = fetch}) {
             method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
             headers: {'Content-Type':'application/json', 'x-goog-api-key':key},
             body: JSON.stringify({
-              contents:[{role:'user', parts:[{text:'다음 학습 초안에 보완할 점 하나를 한국어 한 문장으로 제안하세요.\n' + excerpt}]}],
+              contents:[{role:'user', parts:[{text:instruction+'\n' + excerpt}]}],
               generationConfig:{maxOutputTokens:512}
             })
           })

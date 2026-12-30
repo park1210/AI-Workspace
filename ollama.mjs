@@ -7,7 +7,7 @@ export const model = 'qwen2.5:3b'
 const base = 'http://127.0.0.1:11434/api/'
 const root = '.local/reviews'
 
-export function ollama(request = fetch) {
+export function ollama(request = fetch, selected = model) {
   async function call(path, body) {
     let response
     try {
@@ -24,6 +24,22 @@ export function ollama(request = fetch) {
     return response.json()
   }
   return {
+    async models() {
+      const {models} = await call('tags')
+      return models.filter(m => m.size && !m.remote_model && !m.remote_host &&
+        !/cloud|embed/i.test(m.name) && (!m.capabilities || m.capabilities.includes('completion')))
+        .map(m=>m.name)
+    },
+    async generate(instruction, input) {
+      const result=await call('chat',{
+        model:selected,stream:false,think:false,
+        options:{num_gpu:0,num_ctx:4096,num_predict:768,temperature:0.2},
+        messages:[{role:'system',content:instruction},{role:'user',content:input}]
+      })
+      if (!result.done || result.done_reason!=='stop' || !result.message?.content?.trim())
+        throw Error('응답이 완성되지 않았습니다. 요청을 더 짧게 작성해 주세요.')
+      return result.message.content.trim()
+    },
     async check() {
       const {models} = await call('tags')
       const entry = models?.find(m => m.name === model)
