@@ -34,3 +34,16 @@ test('review checkpoint and write-once result',t=>{
   assert.match(readFileSync(path,'utf8'),/feedback[\s\S]+revision/)
   assert.throws(()=>saveResult(id,'overwrite',dir),/EEXIST/)
 })
+
+test('Qwen3 uses structured final answer and auto GPU by default',async()=>{
+  const editor=ollama(async(url,opts)=>{
+    if(url.endsWith('/ps'))return Response.json({models:[]})
+    const body=JSON.parse(opts.body)
+    assert.ok(url.endsWith('/chat'))
+    assert.deepEqual(body.format.required,['answer'])
+    assert.equal(body.think,false)
+    assert.equal(body.options.num_gpu,undefined)
+    return Response.json({message:{content:JSON.stringify({answer:'완료'})},done:true,done_reason:'stop'})
+  },'qwen3:4b')
+  assert.equal(await editor.generate('검토','요청'),'완료')
+})

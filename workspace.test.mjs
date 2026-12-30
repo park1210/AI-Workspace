@@ -51,3 +51,30 @@ test('resume failed writing without a second Gemini request',async t=>{
   assert.equal((await post({resume:id})).status,400)
   assert.equal(stats.reviews,1)
 })
+
+const members=['피클','뮤즈','Dots'].map(agent=>({agent,model:'qwen'}))
+test('role assignment stays attached to each job', async t=>{
+  const {post,list}=await harness(t)
+  assert.equal((await post({...sample,team:[members[0],members[0],members[1]]})).status,400)
+  const first=await (await post({...sample,team:members})).json()
+  await post({...sample,team:members.toReversed()})
+  const jobs=await list()
+  assert.equal(jobs.find(j=>j.id===first.id).team[0].agent,'피클')
+  assert.equal(jobs.find(j=>j.id!==first.id).team[0].agent,'Dots')
+  assert.equal(jobs[0].team[2].text,jobs[0].output)
+})
+test('debate: independent views, shared rebuttals and moderator summary, resume locally',async t=>{
+  const {stats,post,list}=await harness(t)
+  stats.fail=true
+  const {id}=await (await post({...sample,mode:'debate',team:members})).json()
+  stats.fail=false
+  assert.equal((await post({resume:id,device:'cpu'})).status,202)
+  const [job]=await list()
+  assert.equal(job.team.length,7)
+  assert.equal(job.team[6].agent,'피클')
+  assert.equal(job.device,'cpu')
+  assert.equal(stats.reviews,0)
+  assert.equal(stats.local,8)
+  const {turnPrompt}=await import('./team.mjs')
+  for(let i=0;i<7;i++)assert.equal(JSON.parse(turnPrompt(job,i)[1]).선행자료.length,[0,0,0,3,3,3,6][i])
+})

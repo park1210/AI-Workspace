@@ -14,22 +14,41 @@ const prompts=[
 ]
 const assets=new Map([['/','index.html'],['/style.css','style.css'],['/ui.js','ui.js'],['/ridge.svg','ridge.svg']])
 const types={html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg+xml'}
-export function workspace({path=':memory:',client=name=>ollama(fetch,name),cloud=localGemini,usage=geminiStatus}={}){
+import {makePlan,turnPrompt} from './team.mjs'
+export function workspace({path=':memory:',client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
   db.exec(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT, input TEXT, reviewer TEXT, writer TEXT,
     created INTEGER, review TEXT, output TEXT, error TEXT)`)
+  const columns=db.prepare('PRAGMA table_info(jobs)').all()
+  for(const name of ['team','device','metrics']){
+    if(!columns.some(c=>c.name===name)) db.exec('ALTER TABLE jobs ADD COLUMN '+name+' TEXT')
+  }
+  const unpack=j=>j && ({...j,team:JSON.parse(j.team),metrics:JSON.parse(j.metrics)||[]})
   let busy=false
-  const find=id=>db.prepare('SELECT * FROM jobs WHERE id=?').get(id)
+  const find=id=>unpack(db.prepare('SELECT * FROM jobs WHERE id=?').get(id))
   async function processJob(job){
     busy=true
     try{
+      const local=name=>client(name,job.device,stat=>{
+        job.metrics.push(stat)
+        db.prepare('UPDATE jobs SET metrics=? WHERE id=?').run(JSON.stringify(job.metrics),job.id)
+      })
+      if(job.team){
+        for(const [i,step] of job.team.entries()){
+          if(step.text)continue
+          step.text=await local(step.model).generate(...turnPrompt(job,i))
+          db.prepare('UPDATE jobs SET team=?,output=? WHERE id=?').run(
+            JSON.stringify(job.team),i===job.team.length-1?step.text:null,job.id)
+        }
+        return
+      }
       let feedback=job.review
       if(!feedback){
         feedback=job.reviewer==='Gemini'?await cloud().review(job.input,prompts[0]):
-          await client(job.reviewer).generate(prompts[0],job.input)
+          await local(job.reviewer).generate(prompts[0],job.input)
         db.prepare('UPDATE jobs SET review=? WHERE id=?').run(feedback,job.id)
       }
-      const text=await client(job.writer).generate(prompts[1],JSON.stringify({요청:job.input,검토의견:feedback}))
+      const text=await local(job.writer).generate(prompts[1],JSON.stringify({요청:job.input,검토의견:feedback}))
       db.prepare('UPDATE jobs SET output=? WHERE id=?').run(text,job.id)
     }catch(e){
       db.prepare('UPDATE jobs SET error=? WHERE id=?').run(/^(Gemini|Ollama|응답|로컬|\.env)/.test(e.message)?e.message:'작업 처리에 실패했습니다.',job.id)
@@ -53,9 +72,10 @@ export function workspace({path=':memory:',client=name=>ollama(fetch,name),cloud
       }
       if(req.method==='GET' && url==='/status'){
         const models=await client().models().catch(()=>null)
-        return send({models,gemini:usage()})
+        const running=await client().running?.().catch(()=>[])
+        return send({models,gemini:usage(),running:running||[]})
       }
-      if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all())
+      if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(unpack))
       if(req.method!=='POST'||url!=='/jobs')return fail('찾을 수 없습니다.',404)
       if(req.headers.origin!=='http://'+host || req.headers['content-type']!=='application/json')return fail('접근 거부',403)
       let raw=''
@@ -64,18 +84,31 @@ export function workspace({path=':memory:',client=name=>ollama(fetch,name),cloud
       const body=JSON.parse(raw)
       if(busy)return fail('진행 중인 작업이 있습니다.',409)
       const job=body.resume?find(body.resume):body
-      if(body.resume && (!job?.review||job.output||!job.error))return fail('재개할 수 없습니다.')
+      if(body.resume && (!(job?.review||job?.team)||job.output||!job.error))return fail('재개할 수 없습니다.')
       if(!body.resume && (body.review || body.output || body.error))return fail('요청 형식 오류')
-      const {project,input,reviewer,writer}=job
+      const device=body.device??job.device??'auto'
+      if(!['auto','cpu'].includes(device))return fail('실행 장치를 확인하세요.')
+      const team=job.team
+      if(team && !body.resume && (!Array.isArray(team)||team.length!==3||
+        team.some(s=>!['피클','Dots','뮤즈'].includes(s?.agent)||(!body.resume&&s.text))||
+        new Set(team.map(s=>s.agent)).size!==3))return fail('담당자는 한 명씩 지정하세요.')
+      const {project,input}=job
+      const reviewer=team?team[0].model:job.reviewer
+      const writer=team?team[2].model:job.writer
       if(![project,input,reviewer,writer].every(v=>typeof v==='string'&&v.trim())||project.length>40||input.length>2000)return fail('입력 길이를 확인하세요.')
       if(!body.resume && reviewer==='Gemini' && (body.consent!==true||!usage().configured||usage().used>=usage().limit))return fail('Gemini 키, 동의, 한도를 확인하세요.')
       const models=await client().models().catch(()=>[])
+      if(team && team.some(s=>!models.includes(s.model)))return fail('팀 작업은 설치된 로컬 모델만 지원합니다.')
       if(!models.includes(writer)||(!body.resume && reviewer!=='Gemini'&&!models.includes(reviewer)))return fail('Ollama 앱과 설치 모델을 확인하세요.')
       if(busy)return fail('진행 중인 작업이 있습니다.',409)
       const id=body.resume||randomUUID()
       if(body.resume){
-        if(!db.prepare('UPDATE jobs SET error=NULL WHERE id=? AND error IS NOT NULL AND output IS NULL').run(id).changes)return fail('이미 처리한 요청입니다.')
-      }else db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created) VALUES(?,?,?,?,?,?)').run(id,project.trim(),input,reviewer,writer,Date.now())
+        if(!db.prepare('UPDATE jobs SET error=NULL,device=? WHERE id=? AND error IS NOT NULL AND output IS NULL').run(device,id).changes)return fail('이미 처리한 요청입니다.')
+      }else{
+        const assignment=team?makePlan(team,body.mode==='debate'):null
+        db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device) VALUES(?,?,?,?,?,?,?,?)')
+          .run(id,project.trim(),input,reviewer,writer,Date.now(),JSON.stringify(assignment),device)
+      }
       void processJob(find(id))
       send({id},202)
     }catch(e){fail('요청을 처리하지 못했습니다.',e instanceof SyntaxError?400:500)}

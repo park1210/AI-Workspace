@@ -36,22 +36,59 @@ async function api(path,data){
 const projectNames=new Set(['내 작업 공간',...JSON.parse(localStorage.projects||'[]')])
 let project='내 작업 공간',jobs=[],current='',status,posting=false
 const input=$('input'), reviewer=$('reviewer'), writer=$('writer')
+const names=['피클','뮤즈','Dots']
+let mode='basic'
+const rows=names.map((name,i)=>{
+ const row=el('div','','member')
+ const title=el('strong',''),agent=el('select',''),model=el('select','')
+ names.forEach(n=>agent.add(new Option(n,n)))
+ agent.value=name
+ agent.onchange=()=>{
+  const other=rows.find(r=>r.agent!==agent&&r.agent.value===agent.value)
+  if(other){
+   other.agent.value=names.find(n=>rows.every(r=>r.agent.value!==n))
+   const previous=model.value
+   model.value=other.model.value
+   other.model.value=previous
+  }
+ }
+ row.append(title,agent,model)
+ $('members').append(row)
+ return {title,agent,model}
+})
+function choose(next){
+ mode=next
+ const basic=mode==='basic', debate=mode==='debate'
+ $('basic').hidden=!basic
+ $('members').hidden=basic
+ $('subtitle').textContent=basic?'요청을 입력하면 검토와 작성을 나눠 진행해요.':debate?'세 명이 의견을 교환하고 진행자가 쟁점을 정리해요.':'팀장이 방향을 정하고 조사와 작성을 이어가요.'
+ document.querySelectorAll('#modes button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===mode))
+ rows.forEach(({title,agent,model},i)=>{
+  title.textContent=(debate?['진행 · 실행성','참여 · 기회','참여 · 위험']:['팀장','시장 조사','글 작성'])[i]
+  agent.setAttribute('aria-label',title.textContent+' 담당자')
+  model.setAttribute('aria-label',title.textContent+' 모델')
+ })
+ update()
+}
+document.querySelectorAll('#modes button').forEach(b=>b.onclick=()=>choose(b.dataset.mode))
 const active=()=>jobs.some(j=>!j.output&&!j.error)
 function update(){
- const cloud=reviewer.value==='Gemini'
+ const cloud=mode==='basic'&&reviewer.value==='Gemini'
  $('count').textContent=input.value.length.toLocaleString()+' / 2,000'
  $('privacy').replaceChildren(icon('lock'),cloud?'Google에 요청 전송':'이 기기에서만 처리')
  $('privacy').className=cloud?'cloud':''
  $('run').disabled=posting||active()||!input.value.trim()||!writer.value||!reviewer.value
  $('hint').textContent=active()?'진행 중인 작업이 끝나면 다음 작업을 시작할 수 있어요.':
- !writer.value?'Ollama를 실행하고 연결 설정에서 새로고침하세요.':cloud?'Gemini는 검토만 담당합니다. 민감한 정보는 입력하지 마세요.':'로컬 모델은 CPU로 실행됩니다. 같은 모델도 역할별로 따로 호출해요.'
+ !writer.value?'Ollama를 실행하고 연결 설정에서 새로고침하세요.':cloud?'Gemini는 검토만 담당합니다. 민감한 정보는 입력하지 마세요.':
+ mode==='basic'?'모델을 처음 실행하면 준비에 몇 분이 걸릴 수 있어요.':
+ '이름은 로컬 역할 별칭입니다. 외부 계정이나 웹 검색은 사용하지 않아요. '+(mode==='debate'?'첫 의견 3회 → 상호 답변 3회 → 정리 1회':'입력한 자료를 분석합니다. 담당자를 바꾸면 모델도 함께 이동해요.')
 }
 async function refresh(){
  status=await api('/status')
  const {models,gemini:g}=status
  $('status').textContent=models?.length?'Ollama 연결됨':'Ollama 확인 필요'
  $('status').className=models?.length?'':'off'
- for(const select of [reviewer,writer]){
+ for(const select of [reviewer,writer,...rows.map(r=>r.model)]){
   const previous=select.value
   const options=(models||[]).map(m=>new Option(m,m))
   if(select===reviewer){
@@ -60,7 +97,7 @@ async function refresh(){
     options.push(option)
   }
   select.replaceChildren(...options)
-  const preferred=[previous,'qwen2.5:3b',...(models||[])].find(v=>v&&options.some(o=>o.value===v&&!o.disabled))
+  const preferred=[previous,rows.some(r=>r.model===select)?'gemma3:4b':'qwen2.5:3b','qwen3:4b',...(models||[])].find(v=>v&&options.some(o=>o.value===v&&!o.disabled))
   if(!preferred)select.add(new Option('모델 없음',''),0)
   select.value=preferred||''
  }
@@ -90,23 +127,38 @@ function render(){
  view.hidden=!job
  update()
  if(!job)return
- const {input:text,reviewer:r,writer:w,review,output,error}=job
- view.replaceChildren(el('small',new Date(job.created).toLocaleString('ko-KR')),el('h2','작업 과정'))
- for(const [title,model,content] of [['내 요청','',text],['검토',r,review],['최종 결과',w,output]]){
+ const {input:text,reviewer:r,writer:w,review,output,error,team}=job
+ const debate=team?.length===7
+ const lines=team?team.map((s,i)=>[(i+1)+' · '+s.role+' / '+s.agent,s.model,s.text]):[['검토',r,review],['최종 결과',w,output]]
+ lines.unshift(['내 요청','',text])
+ view.replaceChildren(el('small',new Date(job.created).toLocaleString('ko-KR')),el('h2',debate?'토론방':team?'역할 분담':'작업 과정'))
+ for(const [index,[title,model,content]] of lines.entries()){
   const card=el('article','')
   card.append(el('strong',title),el('small',model))
   if(content)card.append(el('p',content))
   else if(!error)card.append(el('p','생성 중…','pending'))
+  const stat=job.metrics?.[index-(!team&&r==='Gemini'?2:1)]
+  if(stat && content)card.append(el('small',[(stat.vram===null?'장치 미확인':stat.vram?'GPU '+stat.vram+' MiB':'CPU'),stat.seconds+'초',stat.tps+' 토큰/초'].join(' · ')))
   view.append(card)
   if(!content)break
  }
  if(error)view.append(el('p',error,'error'))
  const tools=el('div','','bar')
- tools.append(button('요청 다시 편집',()=>{input.value=text;navigate(project);input.focus()},'secondary'))
- if(error&&review)tools.append(button('작성만 재개',()=>submit({resume:current}),'primary'))
+ tools.append(button('요청 다시 편집',()=>{
+  input.value=text
+  $('device').value=job.device||'auto'
+  if(team)rows.forEach(({agent,model},i)=>{agent.value=team[i].agent;model.value=team[i].model})
+  else{reviewer.value=r;writer.value=w}
+  choose(debate?'debate':team?'roles':'basic')
+  navigate(project);input.focus()
+ },'secondary'))
+ if(error&&(review||team)){
+  tools.append(button('이어서 실행',()=>submit({resume:job.id}),'primary'))
+  if(job.device!=='cpu')tools.append(button('CPU로 재개',()=>submit({resume:job.id,device:'cpu'}),'secondary'))
+ }
  if(output)tools.append(button('결과 다운로드',()=>{
   const a=el('a','')
-  a.href=URL.createObjectURL(new Blob([['내 요청',text,'검토 · '+r,review,'결과 · '+w,output].join('\n\n')],{type:'text/plain;charset=utf-8'}))
+  a.href=URL.createObjectURL(new Blob([lines.map(([role,name,body])=>[role,name].filter(Boolean).join(' · ')+'\n'+body).join('\n\n')],{type:'text/plain;charset=utf-8'}))
   a.download='workspace-'+current.slice(0,8)+'.txt';a.click()
   setTimeout(()=>URL.revokeObjectURL(a.href),1000)
  },'primary'))
@@ -132,7 +184,9 @@ async function submit(body){
  finally{posting=false;update()}
 }
 $('run').onclick=()=>{
- const data={project,input:input.value.trim(),reviewer:reviewer.value,writer:writer.value}
+ const data={project,input:input.value.trim(),device:$('device').value,mode}
+ if(mode==='basic')Object.assign(data,{reviewer:reviewer.value,writer:writer.value})
+ else data.team=rows.map(({agent,model})=>({agent:agent.value,model:model.value}))
  if(data.reviewer==='Gemini'){
   if(!confirm('입력한 요청 전체를 Google Gemini에 1회 전송합니다. 개인 정보와 기밀이 없는지 확인했나요?'))return
   data.consent=true
@@ -150,7 +204,8 @@ $('settings').onclick=$('status').onclick=async()=>{
  try{
   await refresh()
   const {gemini:g,models}=status
-  details.replaceChildren(el('h2','연결 설정'),el('strong','Ollama · CPU'),el('p',models?.join(', ')||'Ollama 앱과 로컬 모델을 확인하세요.'),
+  const devices=status.running?.map(m=>m.name+' · '+(m.vram?'GPU '+m.vram+' MiB':'CPU')).join(', ')
+  details.replaceChildren(el('h2','연결 설정'),el('strong',devices||'Ollama · 대기'),el('p',models?.join(', ')||'Ollama 앱과 로컬 모델을 확인하세요.'),
   el('strong','Gemini · '+(g.configured?'키 등록됨':'키 없음')),el('p','오늘 이 앱에서 '+g.used+' / '+g.limit+'회 사용 (UTC 기준)'),
   el('p','프로젝트 .env에 GEMINI_API_KEY를 설정하면 검토 모델로 선택할 수 있어요. 실제 인증은 요청할 때 확인합니다.'),
   button('연결 새로고침',$('settings').onclick,'primary'))
@@ -170,4 +225,4 @@ async function poll(){
  catch{$('error').textContent='서버 연결 끊김'}
  setTimeout(poll,active()?800:5000)
 }
-render();refresh().catch(()=>{$('status').textContent='연결 확인 필요'});poll()
+choose(mode);render();refresh().catch(()=>{$('status').textContent='연결 확인 필요'});poll()
