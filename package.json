@@ -2,7 +2,9 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "test": "node start.mjs",
+    "test": "node start.mjs && node start.mjs --mock-gemini && node --test gemini.test.mjs",
+    "gemini": "node start.mjs --gemini",
+    "mock": "node start.mjs --mock-gemini",
     "manual": "node start.mjs --manual"
   }
 }

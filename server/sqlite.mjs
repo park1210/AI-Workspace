@@ -7,14 +7,6 @@ export class SQLiteDatabase {
   constructor(path) {
     this.sqlite = new DatabaseSync(path, { timeout: 5000 });
     this.sqlite.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-    this.assertNodeSqliteSupport();
-  }
-  assertNodeSqliteSupport() {
-    const probe = this.sqlite.prepare('SELECT 1');
-    if (typeof probe.columns !== 'function') {
-      this.sqlite.close();
-      throw new Error(`node:sqlite StatementSync.columns() is unavailable in ${process.version}. Use Node.js 24 LTS or run node start.mjs.`);
-    }
   }
   prepare(sql) { return new Statement(this, sql); }
   async batch(statements) {
@@ -41,7 +33,13 @@ class Statement {
   execute() {
     const statement = this.database.sqlite.prepare(this.sql);
     let results = [], changes = 0, lastRowId = 0;
-    if (statement.columns().length) results = statement.all(...this.values).map(row => ({ ...row }));
+    // Node 22.15 lacks columns(). EXPLAIN inspects the query without executing
+    // writes, including WITH ... INSERT and DELETE ... RETURNING.
+    const returnsRows = statement.columns
+      ? statement.columns().length > 0
+      : this.database.sqlite.prepare('EXPLAIN ' + this.sql).all(...this.values)
+          .some(row => row.opcode === 'ResultRow');
+    if (returnsRows) results = statement.all(...this.values).map(row => ({ ...row }));
     else { const result = statement.run(...this.values); changes = Number(result.changes); lastRowId = Number(result.lastInsertRowid); }
     return { success: true, results, meta: { changes, last_row_id: lastRowId, duration: 0 } };
   }
