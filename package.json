@@ -2,9 +2,11 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "test": "node start.mjs && node start.mjs --mock-gemini && node --test gemini.test.mjs",
+    "test": "node start.mjs && node start.mjs --mock-gemini && node --test gemini.test.mjs ollama.test.mjs",
     "gemini": "node start.mjs --gemini",
     "mock": "node start.mjs --mock-gemini",
-    "manual": "node start.mjs --manual"
+    "manual": "node start.mjs --manual",
+    "team": "node start.mjs --team",
+    "ollama": "node start.mjs --local"
   }
 }
