@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto'
 import {fileURLToPath} from 'node:url'
 import {resolve,dirname} from 'node:path'
 import {fileModel,exchange} from './file-handoff.mjs'
+import {driveInbox,driveModel} from './drive-handoff.mjs'
 import {execFile} from 'node:child_process'
 import {geminiStatus,localGemini} from './gemini.mjs'
 import {ollama} from './ollama.mjs'
@@ -18,7 +19,7 @@ const types={html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg
 import {makePlan,turnPrompt,validTeam,external} from './team.mjs'
 import {tickets} from './handoff.mjs'
 import {dotsCheck} from './dots-check.mjs'
-export function workspace({path=':memory:',client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
+export function workspace({path=':memory:',drivePath,client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
   db.exec(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT, input TEXT, reviewer TEXT, writer TEXT,
     created INTEGER, review TEXT, output TEXT, error TEXT)`)
@@ -27,11 +28,14 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
   const probe=dotsCheck()
   const fileRoot=resolve(dirname(path),'handoffs')
   const files=new Map()
+  const drive=driveInbox(dirname(path),drivePath)
+  const fileModes=[fileModel,driveModel]
   function checkFile(job){
-    const result=exchange(fileRoot,job)
+    const model=job.team[job.wait.index].model
+    const result=model===driveModel?drive.transfer(job):exchange(fileRoot,job)
     const {text,...status}=result
     files.set(job.id,status)
-    if(text&&!busy)respond(job,job.wait.turn,text,fileModel)
+    if(text&&!busy)respond(job,job.wait.turn,text,model)
   }
   function scan(){
     if(busy)return
@@ -78,8 +82,8 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
       if(job.team){
         for(const [i,step] of job.team.entries()){
           if(step.text)continue
-          if(step.ask||step.model===external||step.model===fileModel){
-            const wait={index:i,turn:randomUUID(),kind:step.ask?'note':step.model===fileModel?'file':'external',
+          if(step.ask||step.model===external||fileModes.includes(step.model)){
+            const wait={index:i,turn:randomUUID(),kind:step.ask?'note':fileModes.includes(step.model)?'file':'external',
               prompt:step.ask?'':turnPrompt(job,i).join('\n\n')}
             db.prepare('UPDATE jobs SET waiting=? WHERE id=?').run(JSON.stringify(wait),job.id)
             if(wait.kind==='file')checkFile({...job,wait})
@@ -124,17 +128,18 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
       if(req.method==='GET' && url==='/status'){
         const models=await client().models().catch(()=>null)
         const running=await client().running?.().catch(()=>[])
-        return send({models,gemini:usage(),running:running||[]})
+        return send({models,gemini:usage(),running:running||[],drive:drive.status()})
       }
       if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(row=>({...unpack(row),file:files.get(row.id)})))
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/drive-check')return send({match:drive.verify(body.agent,body.value)})
       if(url==='/dots-check'){
         if(body.action==='start')return send(probe.start())
         if(body.action==='cancel'&&probe.cancel(body.id))return send(probe.status())
@@ -176,9 +181,13 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
       const writer=team?team[2].model:job.writer
       if(![project,input,reviewer,writer].every(v=>typeof v==='string'&&v.trim())||project.length>40||input.length>2000)return fail('입력 길이를 확인하세요.')
       if(!body.resume && reviewer==='Gemini' && (body.consent!==true||!usage().configured||usage().used>=usage().limit))return fail('Gemini 키, 동의, 한도를 확인하세요.')
-      const needsLocal=!team||team.some(s=>!s.text&&![external,fileModel].includes(s.model))
+      if(team?.some(s=>!s.text&&s.model===driveModel)){
+        if(body.driveConsent!==true)return fail('Drive에 전달할 작업 내용을 확인하세요.')
+        if(!drive.status().ready)return fail('연결 설정에서 전용 Drive 폴더를 확인하세요.',409)
+      }
+      const needsLocal=!team||team.some(s=>!s.text&&![external,...fileModes].includes(s.model))
       const models=needsLocal?await client().models().catch(()=>[]):[]
-      if(team && team.some(s=>!s.text&&s.model!==external&&s.model!==fileModel&&!models.includes(s.model)))return fail('설치 모델 또는 인계 방식을 선택하세요.')
+      if(team && team.some(s=>!s.text&&s.model!==external&&!fileModes.includes(s.model)&&!models.includes(s.model)))return fail('설치 모델 또는 인계 방식을 선택하세요.')
       if(!team&&(!models.includes(writer)||(!body.resume && reviewer!=='Gemini'&&!models.includes(reviewer))))return fail('Ollama 앱과 설치 모델을 확인하세요.')
       if(busy)return fail('진행 중인 작업이 있습니다.',409)
       const id=body.resume||randomUUID()

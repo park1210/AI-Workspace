@@ -98,6 +98,51 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
 
 import {tickets} from './handoff.mjs'
 const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
+test('Drive checks both originals, requires consent and isolates cloud and local turns',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'drive-'))
+  const drivePath=mkdtempSync(join(dir,'mount-'))
+  const server=workspace({path:join(dir,'db.sqlite'),drivePath,client:()=>({models:async()=>[]}),usage:()=>({})})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(async()=>{await new Promise(r=>server.close(r));rmSync(dir,{recursive:true,force:true})})
+  const origin='http://127.0.0.1:'+server.address().port
+  const team=members.map((m,i)=>({...m,model:i===2?'파일 인계':'Drive 인계'}))
+  const start=driveConsent=>fetch(origin+'/jobs',{method:'POST',headers:{origin,'Content-Type':'application/json'},body:JSON.stringify({...sample,team,driveConsent})})
+  const status=async()=> (await (await fetch(origin+'/status')).json()).drive
+  for(const a of ['pickle','muse']){
+    const name=a+'-check-043.txt'
+    writeFileSync(join(dir,name),'123456 111 222')
+    writeFileSync(join(drivePath,name),'123456 111 222')
+  }
+  writeFileSync(join(drivePath,'pickle-result-043.txt'),'123456 333')
+  const verify=async value=>(await fetch(origin+'/drive-check',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({agent:'muse',value})})).json()
+  assert.equal((await verify('123456 333')).match,true)
+  assert.equal((await verify('123456 334')).match,false)
+  assert.equal((await status()).results.pickle,'일치')
+  assert.equal((await start(false)).status,400)
+  const check=join(drivePath,'muse-check-043.txt')
+  writeFileSync(check,'wrong')
+  assert.equal((await start(true)).status,409)
+  writeFileSync(check,'123456 111 222')
+  const {id}=await (await start(true)).json()
+  async function stage(index){
+    for(let i=0;i<60;i++){
+      const [j]=await (await fetch(origin+'/jobs')).json()
+      if(j.wait?.index===index)return j
+      await new Promise(r=>setTimeout(r,80))
+    }
+    assert.fail('Drive timeout')
+  }
+  for(const [i,a] of ['pickle','muse'].entries()){
+    const j=await stage(i)
+    assert.equal(j.file.box,'AI-Workspace-043/'+a+'/'+id)
+    assert.equal(j.file.dir,join(drivePath,a,id,j.wait.turn))
+    writeFileSync(join(j.file.dir,'reply.json'),JSON.stringify({turn:j.wait.turn,text:'응답'}))
+  }
+  const last=await stage(2)
+  assert.equal(last.file.dir,join(dir,'handoffs','dots',last.wait.turn))
+  assert.equal(last.team[1].source,'Drive 인계')
+})
 test('file handoffs survive restart, reject stale replies and advance roles and debate',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'handoffs-'))
   let server,url

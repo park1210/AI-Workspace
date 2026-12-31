@@ -11,7 +11,13 @@ function folder(agent){
 }
 
 // Paths come only from the configured root, fixed folder names and server UUIDs.
-export function exchange(root,job){
+export function exchange(root,job,perJob=false){
+  const parts=[folder(job.team[job.wait.index].agent)]
+  if(perJob)parts.push(job.id)
+  const result=exchangeFiles(root,job,parts)
+  return {...result,box:parts.join('/')}
+}
+function exchangeFiles(root,job,parts){
   const {index,turn,prompt}=job.wait
   const {agent,role}=job.team[index]
   const request=JSON.stringify({turn,agent,role,prompt},null,2)
@@ -19,7 +25,7 @@ export function exchange(root,job){
   try{
     mkdirSync(dir,{recursive:true})
     if(!lstatSync(dir).isDirectory())throw Error()
-    for(const part of [folder(agent),turn]){
+    for(const part of [...parts,turn]){
       dir=join(dir,part)
       if(!lstatSync(dir,{throwIfNoEntry:false}))mkdirSync(dir)
       if(!lstatSync(dir).isDirectory())throw Error()
