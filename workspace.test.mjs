@@ -98,6 +98,59 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
 
 import {tickets} from './handoff.mjs'
 const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
+test('file handoffs survive restart, reject stale replies and advance roles and debate',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'handoffs-'))
+  let server,url
+  const stop=()=>new Promise(r=>server.close(r))
+  t.after(async()=>{if(server?.listening)await stop();rmSync(dir,{recursive:true,force:true})})
+  async function start(){
+    server=workspace({path:join(dir,'db.sqlite'),client:()=>{throw Error('unexpected model')}})
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    url='http://127.0.0.1:'+server.address().port+'/jobs'
+  }
+  await start()
+  const post=body=>fetch(url,{method:'POST',headers:{origin:new URL(url).origin,'content-type':'application/json'},body:JSON.stringify(body)})
+  async function until(match){
+    for(let n=0;n<60;n++){
+      const [job]=await (await fetch(url)).json()
+      if(match(job))return job
+      await new Promise(r=>setTimeout(r,80))
+    }
+    assert.fail('file state timeout')
+  }
+  const team=members.map(m=>({...m,model:'파일 인계'}))
+  for(const mode of ['roles','debate']){
+    const count=mode==='roles'?3:7
+    const {id}=await (await post({...sample,mode,team,pause:true})).json()
+    for(let i=0;i<count;i++){
+      let job=await until(j=>j.id===id&&j.wait?.index===i)
+      if(i===3){
+        assert.equal(job.wait.kind,'note')
+        assert.equal(job.file,undefined)
+        await post({reply:id,turn:job.wait.turn,text:'의견'})
+        job=await until(j=>j.file)
+        assert.match(job.wait.prompt,/의견/)
+      }
+      const {turn}=job.wait
+      assert.equal(job.file.dir,join(dir,'handoffs',['pickle','muse','dots'][i%3],turn))
+      const request=JSON.parse(readFileSync(join(job.file.dir,'request.json'),'utf8'))
+      assert.equal(request.turn,turn)
+      assert.equal(request.prompt,job.wait.prompt)
+      const path=join(job.file.dir,'reply.json')
+      if(i===0&&mode==='roles'){
+        await stop()
+        writeFileSync(path,JSON.stringify({turn:'wrong',text:'stale'}))
+        await start()
+        assert.match((await until(j=>j.file?.error)).file.error,/turn/)
+      }
+      writeFileSync(path,'\uFEFF'+JSON.stringify({turn,text:'답변 '+i}))
+    }
+    const done=await until(j=>j.output)
+    assert.equal(done.output,'답변 '+(count-1))
+    assert.ok(done.team.every(s=>s.source==='파일 인계'))
+  }
+})
 test('scoped bridge reads one prompt, expires, rejects reuse and preserves wait across restart',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'workspace-'))
  const path=join(dir,'test.sqlite')
