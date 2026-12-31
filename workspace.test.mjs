@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import {workspace} from './workspace.mjs'
 import {prepare,verify} from './dots-file-check.mjs'
-import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,readFileSync,writeFileSync,rmSync,renameSync,existsSync} from 'node:fs'
+import {validFile} from './file-handoff.mjs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 
@@ -98,6 +99,13 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
 
 import {tickets} from './handoff.mjs'
 const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
+test('DriveFS permits zero links only for regular Drive files',()=>{
+  const stat={isFile:()=>true,nlink:0}
+  assert.equal(validFile(stat,true),true)
+  assert.equal(validFile(stat,false),false)
+  assert.equal(validFile({...stat,nlink:2},true),false)
+  assert.equal(validFile({...stat,isFile:()=>false},true),false)
+})
 test('Drive checks both originals, requires consent and isolates cloud and local turns',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'drive-'))
   const drivePath=mkdtempSync(join(dir,'mount-'))
@@ -137,6 +145,15 @@ test('Drive checks both originals, requires consent and isolates cloud and local
     const j=await stage(i)
     assert.equal(j.file.box,'AI-Workspace-043/'+a+'/'+id)
     assert.equal(j.file.dir,join(drivePath,a,id,j.wait.turn))
+    if(i===0){
+      assert.equal(j.wait.published,true)
+      const request=join(j.file.dir,'request.json')
+      renameSync(request,request+'.bak')
+      for(let n=0;n<50&&!(await stage(i)).file.error;n++)await new Promise(r=>setTimeout(r,80))
+      assert.match((await stage(i)).file.error,/재전송/)
+      assert.equal(existsSync(request),false)
+      renameSync(request+'.bak',request)
+    }
     writeFileSync(join(j.file.dir,'reply.json'),JSON.stringify({turn:j.wait.turn,text:'응답'}))
   }
   const last=await stage(2)

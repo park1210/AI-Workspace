@@ -11,36 +11,46 @@ function folder(agent){
 }
 
 // Paths come only from the configured root, fixed folder names and server UUIDs.
-export function exchange(root,job,perJob=false){
+// Windows DriveFS reports nlink=0 even for ordinary synced files.
+export function validFile(stat,drive){
+  return stat.isFile()&&(stat.nlink===1||(drive&&stat.nlink===0))
+}
+export function exchange(root,job,drive=false){
   const parts=[folder(job.team[job.wait.index].agent)]
-  if(perJob)parts.push(job.id)
-  const result=exchangeFiles(root,job,parts)
+  if(drive)parts.push(job.id)
+  const result=exchangeFiles(root,job,parts,drive)
   return {...result,box:parts.join('/')}
 }
-function exchangeFiles(root,job,parts){
+function exchangeFiles(root,job,parts,drive){
   const {index,turn,prompt}=job.wait
   const {agent,role}=job.team[index]
   const request=JSON.stringify({turn,agent,role,prompt},null,2)
   let dir=resolve(root)
   try{
-    mkdirSync(dir,{recursive:true})
+    const published=drive&&job.wait.published
+    const missing={error:'Drive 요청이 사라졌어요. 동기화 상태를 확인하거나 원본을 복원하세요. 자동 재전송은 하지 않습니다.'}
+    if(!drive)mkdirSync(dir,{recursive:true})
     if(!lstatSync(dir).isDirectory())throw Error()
     for(const part of [...parts,turn]){
       dir=join(dir,part)
-      if(!lstatSync(dir,{throwIfNoEntry:false}))mkdirSync(dir)
+      if(!lstatSync(dir,{throwIfNoEntry:false})){
+        if(published)return missing
+        mkdirSync(dir)
+      }
       if(!lstatSync(dir).isDirectory())throw Error()
     }
     const path=join(dir,'request.json')
     const stat=lstatSync(path,{throwIfNoEntry:false})
+    if(!stat&&published)return missing
     if(!stat)writeFileSync(path,request,{flag:'wx'})
-    else if(!stat.isFile()||stat.nlink!==1||stat.size!==Buffer.byteLength(request)||readFileSync(path,'utf8')!==request)
+    else if(!validFile(stat,drive)||stat.size!==Buffer.byteLength(request)||readFileSync(path,'utf8')!==request)
       return {error:'요청 파일이 변경됐어요. 원본을 확인하거나 직접 답변을 입력하세요.'}
   }catch{return {error:'인계 폴더 또는 요청 파일을 확인하세요. 직접 입력도 가능합니다.'}}
   try{
     const path=join(dir,'reply.json')
     const stat=lstatSync(path,{throwIfNoEntry:false})
     if(!stat)return {dir}
-    if(!stat.isFile()||stat.nlink!==1||stat.size>65536)return {dir,error:'64KB 이하의 일반 reply.json 파일만 허용됩니다.'}
+    if(!validFile(stat,drive)||stat.size>65536)return {dir,error:'64KB 이하의 일반 reply.json 파일만 허용됩니다.'}
     const data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(path)))
     if(data?.turn!==turn)return {dir,error:'답변의 turn이 현재 단계와 다릅니다.'}
     if(typeof data.text!=='string'||!data.text.trim()||data.text.length>6000)

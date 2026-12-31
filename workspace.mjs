@@ -33,6 +33,13 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
   function checkFile(job){
     const model=job.team[job.wait.index].model
     const result=model===driveModel?drive.transfer(job):exchange(fileRoot,job)
+    if(model===driveModel&&result.dir&&!job.wait.published){
+      const next={...job.wait,published:true}
+      const saved=db.prepare('UPDATE jobs SET waiting=? WHERE id=? AND waiting=?')
+        .run(JSON.stringify(next),job.id,JSON.stringify(job.wait))
+      if(!saved.changes)return
+      job.wait=next
+    }
     const {text,...status}=result
     files.set(job.id,status)
     if(text&&!busy)respond(job,job.wait.turn,text,model)
