@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id)
 const icons={
+ grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
  plus:'M12 5v14M5 12h14',folder:'M3 6q0-2 2-2h5l3 3h7q1 0 1 2v9q0 2-2 2H5q-2 0-2-2Z',
  arrow:'M4 12h16m-7-7 7 7-7 7',menu:'M3 5h18M3 12h18M3 19h18',down:'M6 9l6 6 6-6',
  settings:'M3 7h5m4 0h9M3 17h11m4 0h3M8 5h4v4H8zM14 15h4v4h-4z',
@@ -35,6 +36,7 @@ async function api(path,data){
 }
 const projectNames=new Set(['내 작업 공간',...JSON.parse(localStorage.projects||'[]')])
 let project='내 작업 공간',jobs=[],current='',status,posting=false
+let board=!['#new','#relay','#dots'].includes(location.hash),roster=[]
 const input=$('input'), reviewer=$('reviewer'), writer=$('writer')
 const defaults=['피클','뮤즈','Dots']
 const external='외부 인계'
@@ -145,6 +147,7 @@ async function refresh(){
  update()
 }
 function navigate(p,id=''){
+ board=false
  const changed=p!==project
  project=p;current=id
  if(changed)projectTeam()
@@ -154,14 +157,19 @@ function navigate(p,id=''){
  window.scrollTo(0,0)
 }
 function render(){
+ $('dashboard').hidden=!board
+ document.querySelector('.wrap').classList.toggle('wide',board)
+ $('overview').classList.toggle('active',board&&dashboard.filter!=='approve')
+ $('inbox').classList.toggle('active',board&&dashboard.filter==='approve')
+ $('badge').textContent=jobs.filter(j=>j.wait?.kind==='approval').length
  $('crumb').textContent=project
  $('projects').replaceChildren(...Array.from(projectNames,p=>{
-  const b=button('',()=>navigate(p),project===p?'active':'')
+  const b=button('',()=>navigate(p),!board&&project===p?'active':'')
   b.append(icon('folder'),el('span',p))
   return b
  }))
- const history=jobs.filter(j=>j.project===project)
- $('history').replaceChildren(...history.map(j=>button((j.wait?.kind==='approval'?'[승인 요청] ':j.wait?.kind==='shift'?'[예약] ':j.wait?'[대기] ':j.team?.at(-1)?.approvedAt?'[승인됨] ':'')+j.input,()=>navigate(project,j.id),current===j.id?'active':'')))
+ const history=board?jobs.filter(j=>!dashboard.scope||j.project===dashboard.scope).slice(0,6):jobs.filter(j=>j.project===project)
+ $('history').replaceChildren(...history.map(j=>button((j.wait?.kind==='approval'?'[승인 요청] ':j.wait?.kind==='shift'?'[예약] ':j.wait?'[대기] ':j.team?.at(-1)?.approvedAt?'[승인됨] ':'')+j.input,()=>navigate(j.project,j.id),!board&&current===j.id?'active':'')))
  if(!history.length)$('history').append(el('p','아직 작업이 없어요.','empty'))
  const job=jobs.find(j=>j.id===current)
  $('compose').hidden=!!job
@@ -169,11 +177,18 @@ function render(){
  const view=$('result')
  view.hidden=!job
  update()
+ if(board){
+  $('compose').hidden=view.hidden=true
+  $('crumb').textContent='AI 회사'
+  $('title').textContent=dashboard.filter==='approve'?'결재함':'운영 대시보드'
+  dashboard.draw()
+  return
+ }
  if(!job)return
  const {input:text,reviewer:r,writer:w,review,output,error,team}=job
  const office=team?.[0]?.phase==='plan'
  const debate=!office&&team?.length>3
- const lines=team?team.map((s,i)=>[(i+1)+' · '+s.role+' / '+s.agent,s.source||s.model,s.text]):[['검토',r,review],['최종 결과',w,output]]
+ const lines=team?team.map((s,i)=>[(i+1)+' · '+s.role+' / '+s.agent,s.source||s.model,s.text]):[['검토',job.reviewSource||r,review],['최종 결과',w,output]]
  lines.unshift(['내 요청','',text])
  view.replaceChildren(el('small',new Date(job.created).toLocaleString('ko-KR')),el('h2',office?'팀장 위임':debate?'토론방':team?'역할 분담':'작업 과정'))
  for(const [index,[title,model,content]] of lines.entries()){
@@ -188,7 +203,7 @@ function render(){
   }else if(content)card.append(el('p',content))
   else if(job.wait)showWait(card,job)
   else if(!error)card.append(el('p','생성 중…','pending'))
-  const stat=step?.stat||(!team?.some(s=>[external,fileModel,driveModel].includes(s.model))&&job.metrics?.[index-(!team&&r==='Gemini'?2:1)])
+  const stat=step?.stat||(!team?.some(s=>[external,fileModel,driveModel].includes(s.model))&&job.metrics?.[index-(!team&&r==='Gemini'&&!job.reviewSource?2:1)])
   if(stat && content)card.append(el('small',[(stat.vram===null?'장치 미확인':stat.vram?'GPU '+stat.vram+' MiB':'CPU'),stat.seconds+'초',stat.tps+' 토큰/초'].join(' · ')))
   view.append(card)
   if(!content)break
@@ -244,8 +259,9 @@ function render(){
  view.append(tools)
 }
 async function sync(){
- const latest=await api('/jobs')
- const changed=JSON.stringify(latest)!==JSON.stringify(jobs)
+ const [latest,staff]=await Promise.all([api('/jobs'),board?api('/shifts'):roster])
+ const changed=JSON.stringify(latest)!==JSON.stringify(jobs)||JSON.stringify(staff)!==JSON.stringify(roster)
+ roster=staff
  jobs=latest
  jobs.forEach(j=>projectNames.add(j.project))
  if(changed)render()
@@ -280,6 +296,8 @@ $('run').onclick=()=>{
  submit(data)
 }
 $('new').onclick=()=>{input.value='';navigate(project);input.focus()}
+$('overview').onclick=()=>dashboard.open('all')
+$('inbox').onclick=()=>dashboard.open('approve')
 input.oninput=reviewer.onchange=writer.onchange=update
 const examples=['CNN과 Transformer를 처음 배우는 사람을 위한 4주 학습 계획을 작성해 줘. 매주 실습 목표를 포함해 줘.','다음 공지를 짧고 자연스럽게 다듬어 줘.\n\n팀에서 매주 금요일마다 진행하고 있었던 회의를 다음 주부터 수요일 오전 10시로 바꾸기로 했습니다.','소규모 팀이 회의 시간을 줄일 수 있는 아이디어 3개와 각각의 실행 방법을 제안해 줘.']
 document.querySelectorAll('.examples button').forEach((b,i)=>b.onclick=()=>{input.value=examples[i];input.focus();update()})
@@ -315,12 +333,21 @@ $('shifts').onclick=async()=>{
     return ()=>min===undefined?control.value:control.valueAsNumber
    }
    const start=field('시작','start'),end=field('종료','end'),limit=field('일일 한도','limit',0,10000),seconds=field('확인 주기(초)','seconds',1,86400)
+   const backup=el('select','')
+   if(key(r.name)!=='ollama'){
+    const label=el('label','한도 소진 시','backup')
+    backup.setAttribute('aria-label',r.name+' 대체 모델')
+    backup.add(new Option('다음 근무까지 대기',''))
+    for(const m of new Set([...(status?.models||[]),r.backup].filter(Boolean)))backup.add(new Option('Ollama · '+m,m))
+    backup.value=r.backup||''
+    label.append(backup);row.append(label)
+   }
    form.append(row)
-   return ()=>({name:r.name,start:start(),end:end(),limit:limit(),seconds:seconds()})
+   return ()=>({name:r.name,start:start(),end:end(),limit:limit(),seconds:seconds(),backup:backup.value})
   })
   const save=el('button','근무 설정 저장','primary'),alert=el('p','','error')
   save.type='submit'
-  form.append(el('p','확인 주기는 Workspace의 예약 재확인과 답변 파일 검사에 적용됩니다. 외부 앱의 예약이나 제공사 한도는 별도입니다. 설정은 모든 프로젝트에 적용됩니다.'),alert,save)
+  form.append(el('p','근무 중 앱 한도를 소진하면 지정한 로컬 모델이 대신 처리합니다. Ollama의 근무 시간과 한도도 적용됩니다. 확인 주기는 Workspace의 예약 및 파일 검사에 적용되고, 외부 앱 예약과 제공사 한도는 별도입니다. 모든 프로젝트에 적용됩니다.'),alert,save)
   form.onsubmit=async e=>{
    e.preventDefault();save.disabled=true
    try{
@@ -376,7 +403,7 @@ document.addEventListener('click',e=>{if(!e.target.closest('aside,#menu'))docume
 async function poll(){
  try{await sync();if($('error').textContent==='서버 연결 끊김')$('error').textContent=''}
  catch{$('error').textContent='서버 연결 끊김'}
- setTimeout(poll,active()?800:jobs.some(j=>j.wait?.kind==='file')?1200:5000)
+ setTimeout(poll,active()?800:jobs.some(j=>j.wait?.kind==='file')?1200:board?3000:5000)
 }
 $('rounds').onchange=update
 choose(mode);render();refresh().then(()=>{if(savedTeams.has(project))projectTeam()}).catch(()=>{$('status').textContent='연결 확인 필요'});poll()

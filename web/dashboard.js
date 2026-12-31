@@ -1,0 +1,140 @@
+const dashboard={
+ filter:'all',scope:'',page:0,
+ open(filter){
+  board=true
+  this.filter=filter
+  this.scope=''
+  this.page=0
+  document.querySelector('aside').classList.remove('open')
+  render()
+  window.scrollTo(0,0)
+  sync().catch(()=>{$('error').textContent='서버 연결 끊김'})
+ },
+ draw(){
+  const panel=$('dashboard')
+  const labels={all:'전체',live:'진행 중',wait:'대기 중',approve:'결재 대기',done:'완료',issue:'확인 필요'}
+  const state=j=>j.output?'done':j.error||j.file?.error?'issue':j.wait?.kind==='approval'?'approve':j.wait?'wait':'live'
+  const step=j=>j.team?.find(s=>!s.text)
+  const local=s=>s?.source?.startsWith('한도 대체')||![external,fileModel,driveModel].includes(s?.model)
+  const actor=j=>step(j)?.agent||(!j.review&&j.reviewer==='Gemini'?'Gemini':'Ollama')
+  const brief=j=>{
+   const s=state(j)
+   if(s==='issue')return j.error||j.file.error
+   if(s==='approve')return j.team.at(-1).agent+' · 보고서 검토'
+   if(s==='done')return j.team?.at(-1)?.approvedAt?'최종 승인':'작업 완료'
+   if(j.wait?.kind==='note')return '사용자 의견 대기'
+   if(j.wait?.kind==='shift')return j.wait.name+' · '+j.wait.reason+' · '+new Date(j.wait.next).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
+   return actor(j)+' · '+(j.wait?'답변 대기':step(j)?.role||(j.review?'작성':'검토'))
+  }
+  const heading=(title,action)=>{
+   const h=el('div','','dash-head')
+   h.append(el('h2',title))
+   if(action)h.append(action)
+   return h
+  }
+  const card=()=>el('div','','dash-card')
+  const select=el('select','')
+  select.setAttribute('aria-label','프로젝트 필터')
+  select.add(new Option('전체 프로젝트',''))
+  for(const p of projectNames)select.add(new Option(p,p))
+  select.value=this.scope
+  select.onchange=()=>{this.scope=select.value;this.page=0;render()}
+  const visible=jobs.filter(j=>!this.scope||j.project===this.scope)
+  const matching=k=>visible.filter(j=>k==='all'||state(j)===k)
+  const pick=k=>{this.filter=k;this.page=0;render()}
+  const top=el('div','','dash-top')
+  const title=el('div','')
+  title.append(el('span',new Date().toLocaleDateString('ko-KR',{month:'long',day:'numeric',weekday:'long'}),'label'),el('h1','AI 회사 운영 현황'))
+  top.append(title,select,button('＋ 새 작업',()=>{input.value='';navigate(this.scope||project);input.focus()},'primary'))
+  const metrics=el('div','','dash-metrics')
+  for(const k of ['live','wait','approve','done']){
+   const item=button('',()=>pick(this.filter===k?'all':k),'metric '+k)
+   item.setAttribute('aria-pressed',this.filter===k)
+   item.append(el('span',labels[k]),el('b',matching(k).length))
+   metrics.append(item)
+  }
+  const grid=el('div','','dash-grid'),left=el('div','','dash-column'),right=el('div','','dash-column')
+  const work=card(),tabs=el('div','','dash-tabs')
+  for(const k of ['all','approve','issue']){
+   const tab=button(labels[k]+' '+matching(k).length,()=>pick(k),this.filter===k?'active':'')
+   tabs.append(tab)
+  }
+  work.append(heading(this.filter==='approve'?'사장 결재함':this.filter==='all'?'업무 현황':labels[this.filter]+' 업무'),tabs)
+  const tasks=matching(this.filter)
+  const pageSize=6
+  this.page=Math.max(0,Math.min(this.page,Math.ceil(tasks.length/pageSize)-1))
+  for(const j of tasks.slice(this.page*pageSize,(this.page+1)*pageSize)){
+   const b=button('',()=>navigate(j.project,j.id),'dash-job')
+   const meta=el('div','','dash-meta')
+   const total=j.team?.length||2
+   const n=j.team?j.team.filter(s=>s.text).length:Number(!!j.review)+Number(!!j.output)
+   const meter=el('progress','')
+   meter.max=total;meter.value=n;meter.setAttribute('aria-label','단계 진행률')
+   meta.append(el('small',j.project),el('span',labels[state(j)],'pill '+state(j)))
+   b.append(meta,el('strong',j.input),el('small',brief(j)),meter,el('small',n+' / '+total+' 단계'))
+   const substitutes=[j.reviewSource,...(j.team||[]).map(s=>s.source)].filter(s=>s?.startsWith('한도 대체'))
+   if(substitutes.length)b.append(el('small',[...new Set(substitutes)].join(' · '),'substitute'))
+   work.append(b)
+  }
+  if(!tasks.length)work.append(el('p',this.filter==='approve'?'검토할 보고서가 없습니다.':this.filter==='all'?'새 작업을 시작하면 담당자와 진행 단계가 표시됩니다.':'해당하는 업무가 없습니다.','dash-empty'))
+  if(tasks.length>pageSize){
+   const prev=button('이전',()=>{this.page--;render()}),next=button('다음',()=>{this.page++;render()})
+   prev.disabled=this.page===0;next.disabled=(this.page+1)*pageSize>=tasks.length
+   const nav=el('div','','dash-head')
+   nav.append(prev,el('span',(this.page+1)+' / '+Math.ceil(tasks.length/pageSize)),next)
+   work.append(nav)
+  }
+  const staff=card()
+  staff.append(heading('AI 근무 현황',button('설정',()=>$('shifts').click(),'secondary')),el('small','전체 프로젝트 · 오늘 사용량 / 일일 한도'))
+  const running=jobs.filter(j=>state(j)==='live')
+  const key=n=>n.trim().normalize().toLowerCase()
+  for(const r of roster){
+    const working=running.some(j=>{
+     if(step(j)?.source?.startsWith('한도 대체'))return r.name==='Ollama'
+     return key(actor(j))===key(r.name)||r.name==='Ollama'&&j.team&&local(step(j))
+    })
+   const full=r.limit>0&&r.used>=r.limit
+   const row=el('div','','staff-row')
+   const badge=el('b',Array.from(r.name)[0].toUpperCase(),'avatar-letter')
+   const info=el('div','')
+   info.append(el('strong',r.name),el('small',r.start===r.end?'24시간':r.start+' – '+r.end))
+   const usage=el('div','','staff-usage')
+   const tag=working?['작업 중','live']:!r.onDuty?['퇴근','done']:full?['한도 도달','issue']:['근무 중','on']
+   usage.append(el('span',tag[0],'pill '+tag[1]),el('small',r.used+' / '+(r.limit||'∞')+'회'+(r.limit?' · 잔여 '+Math.max(0,r.limit-r.used):'')))
+   row.append(badge,info,usage)
+   if(r.backup)row.append(el('small','대체 · '+r.backup,'substitute'))
+   staff.append(row)
+  }
+  if(!roster.length)staff.append(el('p','근무 설정을 불러오는 중입니다.','dash-empty'))
+  const org=card()
+  const p=this.scope||visible.find(j=>j.team)?.project||[...savedTeams.keys()][0]||project
+  const saved=savedTeams.get(p),recent=visible.find(j=>j.project===p&&j.team)
+  const members=saved?.members||recent?.team.slice(0,3)
+  const isDebate=saved?saved.mode==='debate':recent?.team.length>3&&!recent?.team[0].phase
+  org.append(heading('프로젝트 조직도',button('팀 편집',()=>{
+   navigate(p)
+   if(saved)projectTeam()
+   else{
+    if(recent)assign(members.map((s,i)=>({...s,role:isDebate||!i&&s.phase==='plan'?null:s.role})))
+    choose(!recent||recent.team[0].phase==='plan'?'office':isDebate?'debate':'roles')
+   }
+   $('agents').click()
+  },'secondary')),
+   el('p',p+' · '+(saved?'저장된 팀':recent?'최근 작업 기준':'미설정'),'org-name'))
+  if(members){
+   const chart=el('div','','org-chart')
+   const node=(role,name)=>{
+    const box=el('div','','org-node')
+    box.append(el('small',role),el('strong',name))
+    return box
+   }
+   chart.append(node('사장','나'),node(isDebate?'진행자':'팀장',members[0].agent))
+   const people=el('div','','org-people')
+   for(const m of members.slice(1))people.append(node(isDebate?'참여자':m.role||'팀원',m.agent))
+   chart.append(people);org.append(chart)
+  }else org.append(el('p','팀을 지정하고 프로젝트 팀 저장을 눌러 주세요.','dash-empty'))
+  left.append(work);right.append(staff,org)
+  grid.append(left,right)
+  panel.replaceChildren(top,metrics,grid)
+ }
+}

@@ -149,6 +149,40 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
 
 import {tickets} from './handoff.mjs'
 const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
+test('dashboard roster and quota fallback respect opt-in, installed models and Ollama limits',async t=>{
+  const {post,base,list,stats}=await harness(t)
+  const save=rows=>fetch(base+'/shifts',{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(rows)})
+  const rule={name:'피클',start:'00:00',end:'00:00',limit:1,seconds:10,backup:'qwen'}
+  const roster=async()=> (await fetch(base+'/shifts')).json()
+  assert.equal((await save([{...rule,backup:'unknown'}])).status,400)
+  assert.equal((await save([rule])).status,200)
+  const team=manualTeam.map((m,i)=>i===2?{...m,agent:'디자인'}:m)
+  await post({...sample,team})
+  assert.equal(stats.local,0)
+  const {id}=await (await post({...sample,team})).json()
+  const j=(await list()).find(j=>j.id===id)
+  assert.equal(j.team[0].source,'한도 대체 · qwen')
+  assert.equal(j.wait.index,1)
+  assert.equal(stats.local,1)
+  const staff=await roster()
+  assert.equal(staff.find(r=>r.name==='피클').used,1)
+  assert.equal(staff.find(r=>r.name==='디자인').onDuty,true)
+  assert.equal(staff.find(r=>r.name==='Ollama').used,1)
+  await save([{...rule,name:'Ollama',backup:''}])
+  const third=await (await post({...sample,team})).json()
+  assert.equal((await list()).find(j=>j.id===third.id).wait.name,'Ollama')
+  assert.equal(stats.local,1)
+  for(const asset of ['/dashboard.js','/dashboard.css'])assert.equal((await fetch(base+asset)).status,200)
+})
+test('Gemini workspace limit falls back locally without another external call',async t=>{
+  const {post,base,list,stats}=await harness(t)
+  const r=await fetch(base+'/shifts',{method:'POST',headers:{origin:base,'content-type':'application/json'},
+    body:JSON.stringify([{name:'Gemini',start:'00:00',end:'00:00',limit:1,seconds:5,backup:'qwen'}])})
+  assert.equal(r.status,200)
+  for(let n=0;n<2;n++)await post({...sample,reviewer:'Gemini',consent:true})
+  assert.equal(stats.reviews,1)
+  assert.equal((await list()).filter(j=>j.reviewSource==='한도 대체 · qwen').length,1)
+})
 const plan=JSON.stringify([{member:2,task:'목차 구성'},{member:1,task:'근거 확인'}])
 test('office manager controls assignment order and only owner finalizes revised report',async t=>{
   const {post,list}=await harness(t)

@@ -1,14 +1,17 @@
 <!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Workspace</title><link rel="stylesheet" href="/style.css"><script defer src="/ui.js"></script></head>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Workspace</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/dashboard.css"><script defer src="/dashboard.js"></script><script defer src="/ui.js"></script></head>
 <body><aside>
 <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#097763" stroke-width="5" stroke-linecap="round"><path d="M4 22L12 7Q14 4 16 8L24 24M12 24L21 8Q23 4 25 9L29 17"/></svg>AI Workspace</div>
 <button id="new"><i data-i="plus"></i>새 작업</button>
+<button id="overview"><i data-i="grid"></i>운영 대시보드</button>
+<button id="inbox"><i data-i="review"></i>결재함 <span id="badge">0</span></button>
 <section><h4>프로젝트<button id="add" aria-label="프로젝트 추가"><i data-i="plus"></i></button></h4><div id="projects"></div></section>
 <section class="recent"><h4>최근 작업</h4><div id="history"></div></section>
-<div class="foot"><button id="shifts"><i data-i="settings"></i>근무 시간과 한도</button><button id="relay"><i data-i="review"></i>세 AI 협업 검증</button><button id="dots"><i data-i="review"></i>Dots 연결 테스트</button><button id="agents"><i data-i="pen"></i>에이전트 관리</button><button id="settings"><i data-i="settings"></i>연결 설정</button><small>AI Workspace　v0.5</small></div>
+<div class="foot"><button id="shifts"><i data-i="settings"></i>근무 시간과 한도</button><button id="relay"><i data-i="review"></i>세 AI 협업 검증</button><button id="dots"><i data-i="review"></i>Dots 연결 테스트</button><button id="agents"><i data-i="pen"></i>에이전트 관리</button><button id="settings"><i data-i="settings"></i>연결 설정</button><small>AI Workspace　v0.5.1</small></div>
 </aside>
 <main><header><button id="menu" aria-label="메뉴"><i data-i="menu"></i></button><i data-i="folder"></i><span id="crumb"></span><span class="sep">/</span><strong id="title">새 작업</strong><button id="status">연결 확인 중</button></header>
 <div class="wrap">
+<div id="dashboard" hidden></div>
 <div id="compose">
 <div class="hero"><div class="label">AI WORKSPACE</div><h1>어떤 작업을 시작할까요?</h1><p id="subtitle"></p></div>
 <nav id="modes" aria-label="작업 방식"><button data-mode="basic">빠른 검토</button><button data-mode="office">팀장 위임</button><button data-mode="roles">역할 분담</button><button data-mode="debate">토론방</button></nav>
