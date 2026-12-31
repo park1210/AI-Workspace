@@ -2,6 +2,23 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import {workspace} from './workspace.mjs'
+import {prepare,verify} from './dots-file-check.mjs'
+import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+
+test('Dots file check distinguishes pending, incorrect and matching replies',t=>{
+  const root=mkdtempSync(join(tmpdir(),'dots-test-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const {dir,id}=prepare(root)
+  const {code,a,b}=JSON.parse(readFileSync(join(dir,'request.json'),'utf8'))
+  assert.equal(verify(root,id),'답변 대기 중')
+  assert.throws(()=>verify(root,'../'))
+  writeFileSync(join(dir,'reply.txt'),code+' 0')
+  assert.equal(verify(root,id),'코드 또는 합계 불일치')
+  writeFileSync(join(dir,'reply.txt'),'\uFEFF'+code+' '+(a+b)+'\r\n')
+  assert.equal(verify(root,id),'파일 왕복 확인 완료')
+})
 
 const sample={project:'프로젝트',input:'회의 시간 안내문',reviewer:'qwen',writer:'qwen'}
 async function harness(t){
@@ -80,9 +97,6 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
 })
 
 import {tickets} from './handoff.mjs'
-import {mkdtempSync,rmSync} from 'node:fs'
-import {tmpdir} from 'node:os'
-import {join} from 'node:path'
 const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
 test('scoped bridge reads one prompt, expires, rejects reuse and preserves wait across restart',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'workspace-'))

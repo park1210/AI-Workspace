@@ -367,13 +367,25 @@ $('editTeam').onclick=$('agents').onclick=()=>{
 
 function probePrompt(id){
  return [
-  '연결된 내 Windows PC의 PowerShell에서 아래 테스트만 한 번 실행하고 결과의 receipt만 알려줘. 클라우드 환경에서는 실행하지 마. 다른 파일이나 웹사이트에 접근하지 말고, 로컬 실행이 불가능하면 이유를 알려줘.',
-  "$url = 'http://127.0.0.1:4317/dots-check/turn'",
+  '연결된 내 Windows PC의 PowerShell에서 아래 블록 전체를 한 번 실행해 줘. 클라우드에서 실행하거나 다른 파일, 웹사이트에 접근하지 마. 출력 한 줄을 그대로 알려줘. 실행할 수 없다면 NOT_RUN과 이유를, 출력이 없다면 NO_OUTPUT을 알려줘.',
+  '& {',
+  "$ErrorActionPreference = 'Stop'",
+  "$stage = 'READ'",
+  'try {',
+  "$url = '"+location.origin+"/dots-check/turn'",
   "$id = '"+id+"'",
   "$params = @{ Uri=$url; Method='POST'; ContentType='application/json'; TimeoutSec=10 }",
   "$task = Invoke-RestMethod @params -Body (@{id=$id;action='read'} | ConvertTo-Json -Compress)",
   "$reply = @{id=$id;action='reply';nonce=$task.nonce;answer=([int]$task.a + [int]$task.b)}",
-  "(Invoke-RestMethod @params -Body ($reply | ConvertTo-Json -Compress)).receipt"
+  "$stage = 'REPLY'",
+  "$result = Invoke-RestMethod @params -Body ($reply | ConvertTo-Json -Compress)",
+  "if ($result.receipt -match '^[A-F0-9]{10}$') { 'receipt=' + $result.receipt } else { 'REPLY INVALID_RESPONSE' }",
+  '} catch {',
+  '$err = $_.Exception',
+  'if ($err.Response) { "$stage HTTP " + [int]$err.Response.StatusCode }',
+  'else { "$stage " + $err.GetType().Name + " " + $err.Status + " " + $err.GetBaseException().SocketErrorCode }',
+  '}',
+  '}'
  ].join('\n')
 }
 $('dots').onclick=()=>{
@@ -394,7 +406,9 @@ $('dots').onclick=()=>{
     last=state+id
     box.replaceChildren()
     if(waiting){
-     box.append(el('strong',state==='read'?'요청 조회됨 · 답변 대기':'요청 대기 중'),
+     box.append(el('strong',state==='read'?'요청 조회됨 · 답변 대기':'첫 조회 대기 중'),
+      el('p',state==='read'?'숫자 조회에 성공했어요. 합계가 접수되면 확인 번호가 발급됩니다.':'조회가 아직 확인되지 않았어요. NOT_RUN이면 Dots의 이 PC 연결과 PowerShell 실행 가능 여부를 확인하세요.'),
+      el('p','READ는 조회, REPLY는 합계 전송 단계입니다. HTTP 409가 뜨면 완료 여부와 만료 시각을 확인하고 최신 문구를 사용하세요.'),
       el('p','아래 문구를 복사해 이 컴퓨터에 연결된 본인의 Dots 대화에 붙여넣으세요. 만료 시각 '+new Date(test.expires).toLocaleTimeString('ko-KR')))
      const prompt=el('textarea','')
      prompt.value=probePrompt(id)
