@@ -152,3 +152,43 @@ test('custom agent profile and original counts survive handoff',async()=>{
  assert.match(guide,/기획 전문가/)
  assert.match(JSON.parse(input).원문수치[0],/전체 인원은 50명.*13명은 일부/)
 })
+
+import {dotsCheck} from './dots-check.mjs'
+test('Dots probe is separate from jobs, read before reply, single use and revocable',async t=>{
+ const {base,list,stats}=await harness(t)
+ const request=(route,data,browser=true)=>fetch(base+'/dots-check'+route,{
+  method:'POST',headers:{'Content-Type':'application/json; charset=utf-8',...(browser?{origin:base}:{})},body:JSON.stringify(data)
+ })
+ const start=async()=> (await request('',{action:'start'})).json()
+ const status=()=>fetch(base+'/dots-check').then(r=>r.json())
+ const {id}=await start()
+ assert.equal((await status()).state,'waiting')
+ const read={id,action:'read'}
+ assert.equal((await request('/turn',read)).status,403)
+ assert.equal((await request('/turn',{id,action:'reply'},false)).status,409)
+ const {nonce,a,b}=await (await request('/turn',read,false)).json()
+ const state=await status()
+ assert.equal(state.state,'read')
+ assert.equal(state.nonce,undefined)
+ const reply={id,action:'reply',nonce,answer:a+b}
+ assert.equal((await request('/turn',{...reply,answer:-1},false)).status,409)
+ const result=await (await request('/turn',reply,false)).json()
+ assert.match(result.receipt,/^[A-F0-9]{10}$/)
+ assert.equal((await status()).receipt,result.receipt)
+ assert.equal((await request('/turn',reply,false)).status,409)
+ const next=await start()
+ assert.equal((await request('/turn',read,false)).status,409)
+ await request('',{action:'cancel',id:next.id})
+ assert.equal((await status()).state,'idle')
+ assert.deepEqual(await list(),[])
+ assert.equal(stats.local+stats.reviews,0)
+})
+test('Dots probe expires while waiting for the reply',()=>{
+ let time=0
+ const probe=dotsCheck(()=>time)
+ const {id}=probe.start()
+ const {nonce,a,b}=probe.exchange({id,action:'read'})
+ time+=600000
+ assert.equal(probe.status().state,'expired')
+ assert.equal(probe.exchange({id,action:'reply',nonce,answer:a+b}),null)
+})

@@ -34,3 +34,4 @@ article textarea{padding:12px;border-radius:10px;background:white;border:1px sol
 article textarea:read-only{height:145px}
 details{border-block:1px solid #d1e1db;padding:12px 0;margin:16px 0}
 summary{cursor:pointer;color:#087762;font-weight:650}
+#details textarea[readonly]{width:100%;height:145px;border:1px solid #c7dcd4;border-radius:10px;padding:12px;margin-bottom:12px;color:#36594d;font-size:13px;background:#f7faf9}

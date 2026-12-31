@@ -1,4 +1,12 @@
-# AI Workspace v0.4
+# AI Workspace v0.4.1
+
+## Dots 로컬 연결 확인
+
+1. Windows에서 `workspace.cmd`를 실행하고 [Dots 연결 테스트](http://127.0.0.1:4317/#dots)를 엽니다. 좁은 화면에서는 왼쪽 메뉴에서 찾을 수 있습니다.
+2. [ChatGPT 데스크톱에서 Dots에 이 PC를 연결](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)한 경우에만 진행하세요. 컴퓨터 접근 권한은 파일과 브라우저에도 적용되며 이 앱이 관리하지 않습니다.
+3. **10분 테스트 시작**을 누르고 문구를 확인한 뒤 **테스트 문구 복사**로 본인의 Dots에 전달합니다. PC의 PowerShell로 테스트용 숫자 두 개를 읽고 합계를 보냅니다. 프로젝트, 계정 키, 모델은 사용하지 않습니다.
+4. 화면에 로컬 왕복 완료가 표시되면 Dots가 알려준 10자리 확인 번호와 대조합니다. 다른 로컬 프로그램도 응답할 수 있어 제공자 계정 인증은 아닙니다. 테스트는 한 번만 응답할 수 있고 재발급, 취소, 만료, 서버 종료 시 무효화됩니다. 컴퓨터 접근 권한은 별도로 해제해야 합니다.
+
 
 Ollama 앱을 시작하고 Windows에서 `workspace.cmd`를 열거나 `npm start` 실행 후 [로컬 화면](http://127.0.0.1:4317)을 엽니다. 외부 인계만 쓰는 팀은 설치된 모델 없이도 진행할 수 있습니다. 원본 데이터와 응답은 이 PC의 `.local/workspace.sqlite`에 평문으로 남습니다. 외부 네트워크에 서버를 공개하지 마세요.
 
@@ -37,7 +45,7 @@ Windows의 기본 Node.js 22.15.0과 Node.js 24.22.3에서 테스트했습니다
 별도 패키지나 키 없이 실행할 수 있습니다.
 - `run.cmd` 또는 `node start.mjs`로 모의 계정 세 개의 초안, 검토, 수정안을 확인합니다.
 - `mock.cmd` 또는 `npm run mock`으로 Gemini 응답을 모의 처리합니다. 네트워크로 Google에 접속하지 않습니다. 검토 결과를 원문에 한 번만 등록하고 종료합니다.
-- `npm test`로 자동 데모와 Gemini 모의 데모 각 7개 항목, 별도 테스트 15개를 실행합니다.
+- `npm test`로 자동 데모와 Gemini 모의 데모 각 7개 항목, 별도 테스트 17개를 실행합니다.
 
 ## 선택 사항 — Gemini 실제 호출
 [Google AI Studio](https://aistudio.google.com/apikey)에서 무료 등급을 확인한 뒤 `.env.example`을 `.env`로 복사해 GEMINI_API_KEY 값을 입력합니다. 같은 이름의 환경변수가 우선합니다. 키를 채팅이나 Git에 올리지 마세요.

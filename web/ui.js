@@ -248,7 +248,7 @@ $('settings').onclick=$('status').onclick=async()=>{
   const {gemini:g,models}=status
   const devices=status.running?.map(m=>m.name+' · '+(m.vram?'GPU '+m.vram+' MiB':'CPU')).join(', ')
   details.replaceChildren(el('h2','연결 설정'),el('strong','Pickle · Meta Muse · Dots'),el('p','계정 인증 없음 · 수동 인계 가능. 이 PC에 접근 가능한 Dots는 작업별 연결 문구를 사용할 수 있어요.'),
-  button('에이전트 관리',()=>{$('agents').click()},'secondary'),el('strong',devices||'Ollama · 대기'),el('p',models?.join(', ')||'Ollama 앱과 로컬 모델을 확인하세요.'),
+  button('Dots 연결 테스트',()=>$('dots').click(),'primary'),button('에이전트 관리',()=>{$('agents').click()},'secondary'),el('strong',devices||'Ollama · 대기'),el('p',models?.join(', ')||'Ollama 앱과 로컬 모델을 확인하세요.'),
   el('strong','Gemini · '+(g.configured?'키 등록됨':'키 없음')),el('p','오늘 이 앱에서 '+g.used+' / '+g.limit+'회 사용 (UTC 기준)'),
   el('p','프로젝트 .env에 GEMINI_API_KEY를 설정하면 검토 모델로 선택할 수 있어요. 실제 인증은 요청할 때 확인합니다.'),
   button('연결 새로고침',$('settings').onclick,'primary'))
@@ -364,3 +364,61 @@ $('editTeam').onclick=$('agents').onclick=()=>{
  },'primary'))
  if(!modal.open)modal.showModal()
 }
+
+function probePrompt(id){
+ return [
+  '연결된 내 Windows PC의 PowerShell에서 아래 테스트만 한 번 실행하고 결과의 receipt만 알려줘. 클라우드 환경에서는 실행하지 마. 다른 파일이나 웹사이트에 접근하지 말고, 로컬 실행이 불가능하면 이유를 알려줘.',
+  "$url = 'http://127.0.0.1:4317/dots-check/turn'",
+  "$id = '"+id+"'",
+  "$params = @{ Uri=$url; Method='POST'; ContentType='application/json'; TimeoutSec=10 }",
+  "$task = Invoke-RestMethod @params -Body (@{id=$id;action='read'} | ConvertTo-Json -Compress)",
+  "$reply = @{id=$id;action='reply';nonce=$task.nonce;answer=([int]$task.a + [int]$task.b)}",
+  "(Invoke-RestMethod @params -Body ($reply | ConvertTo-Json -Compress)).receipt"
+ ].join('\n')
+}
+$('dots').onclick=()=>{
+ document.querySelector('aside').classList.remove('open')
+ const box=el('div','')
+ details.replaceChildren(el('h2','Dots 연결 테스트'),box)
+ if(!modal.open)modal.showModal()
+ let last='',timer
+ const valid=()=>modal.open&&box.isConnected
+ async function load(data){
+  clearTimeout(timer)
+  try{
+   const test=await api('/dots-check',data)
+   if(!valid())return
+   const {id,state,receipt}=test
+   const waiting=state==='waiting'||state==='read'
+   if(last!==state+id){
+    last=state+id
+    box.replaceChildren()
+    if(waiting){
+     box.append(el('strong',state==='read'?'요청 조회됨 · 답변 대기':'요청 대기 중'),
+      el('p','아래 문구를 복사해 이 컴퓨터에 연결된 본인의 Dots 대화에 붙여넣으세요. 만료 시각 '+new Date(test.expires).toLocaleTimeString('ko-KR')))
+     const prompt=el('textarea','')
+     prompt.value=probePrompt(id)
+     prompt.readOnly=true
+     prompt.setAttribute('aria-label','Dots 테스트 문구')
+     const copy=button('테스트 문구 복사',async()=>{
+      try{await navigator.clipboard.writeText(prompt.value);copy.textContent='복사 완료'}
+      catch{prompt.select();copy.textContent='Ctrl+C로 복사'}
+     },'primary')
+     box.append(prompt,copy,button('테스트 취소',()=>load({action:'cancel',id})))
+    }else{
+     if(state==='received'){
+      box.append(el('strong','로컬 왕복 완료 · '+receipt),el('p','Dots 대화에 표시된 확인 번호와 비교하세요. 이 PC의 다른 프로그램도 응답할 수 있으므로 계정 인증을 뜻하지 않습니다.'))
+     }else{
+      if(state==='expired')box.append(el('strong','10분이 지나 만료됐어요.'))
+      box.append(el('p','이 PC에서 임의의 숫자 두 개를 읽고 합계를 돌려받습니다. 프로젝트와 API 키는 테스트에 쓰지 않습니다.'))
+     }
+     box.append(el('p','Dots의 컴퓨터 접근 권한은 파일과 브라우저에도 적용됩니다. 이 앱은 권한을 변경하지 않습니다.'),
+       button(state==='idle'?'10분 테스트 시작':'새 테스트 시작',()=>load({action:'start'}),'primary'))
+    }
+   }
+   if(waiting)timer=setTimeout(()=>load(),1500)
+  }catch{if(valid()){last='';box.replaceChildren(el('p','연결 상태를 확인하지 못했습니다.'),button('다시 확인',()=>load(),'secondary'))}}
+ }
+ load()
+}
+if(location.hash==='#dots')$('dots').click()

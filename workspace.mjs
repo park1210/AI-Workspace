@@ -16,12 +16,14 @@ const assets=new Map([['/','index.html'],['/style.css','style.css'],['/ui.js','u
 const types={html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg+xml'}
 import {makePlan,turnPrompt,validTeam,external} from './team.mjs'
 import {tickets} from './handoff.mjs'
+import {dotsCheck} from './dots-check.mjs'
 export function workspace({path=':memory:',client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
   db.exec(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT, input TEXT, reviewer TEXT, writer TEXT,
     created INTEGER, review TEXT, output TEXT, error TEXT)`)
   const columns=db.prepare('PRAGMA table_info(jobs)').all()
   const grants=tickets()
+  const probe=dotsCheck()
   for(const name of ['team','device','metrics','waiting']){
     if(!columns.some(c=>c.name===name)) db.exec('ALTER TABLE jobs ADD COLUMN '+name+' TEXT')
   }
@@ -105,12 +107,23 @@ export function workspace({path=':memory:',client=(name,device,record)=>ollama(f
         return send({models,gemini:usage(),running:running||[]})
       }
       if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(unpack))
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn'].includes(url))return fail('찾을 수 없습니다.',404)
-      if((url==='/turn'?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']!=='application/json')return fail('접근 거부',403)
+      if(req.method==='GET' && url==='/dots-check')return send(probe.status())
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn'].includes(url))return fail('찾을 수 없습니다.',404)
+      const localClient=url==='/turn'||url==='/dots-check/turn'
+      if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/dots-check'){
+        if(body.action==='start')return send(probe.start())
+        if(body.action==='cancel'&&probe.cancel(body.id))return send(probe.status())
+        return fail('다른 테스트가 시작되었거나 이미 종료되었습니다.',409)
+      }
+      if(url==='/dots-check/turn'){
+        const response=probe.exchange(body)
+        return response?send(response):fail('테스트 요청을 확인하세요.',409)
+      }
       if(url==='/ticket'){
         const job=find(body.id)
         if(!job?.wait||job.wait.kind!=='external'||job.wait.turn!==body.turn)return fail('대기 중인 단계가 아닙니다.')
