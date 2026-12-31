@@ -20,7 +20,9 @@ const types={html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg
 import {makePlan,turnPrompt,validTeam,external} from './team.mjs'
 import {tickets} from './handoff.mjs'
 import {dotsCheck} from './dots-check.mjs'
-export function workspace({path=':memory:',drivePath,client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
+import {shifts} from './shifts.mjs'
+import {officeTeam,officePrompt,distribute,planSchema} from './delegation.mjs'
+export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
   db.exec(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT, input TEXT, reviewer TEXT, writer TEXT,
     created INTEGER, review TEXT, output TEXT, error TEXT)`)
@@ -29,10 +31,25 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
   const probe=dotsCheck()
   const fileRoot=resolve(dirname(path),'handoffs')
   const files=new Map()
+  const schedule=shifts(db,now)
+  const lastCheck=new Map()
+  const queued=new Map()
+  function pause(job,wait){
+    db.prepare('UPDATE jobs SET waiting=? WHERE id=?').run(JSON.stringify(wait),job.id)
+  }
+  function defer(job,index,names){
+    const blocked=schedule.reserve(names)
+    if(!blocked)return false
+    const wait={kind:'shift',index,turn:job.wait?.turn||randomUUID(),...blocked}
+    pause(job,wait)
+    queued.set(job.id,wait.next)
+    return true
+  }
   const drive=driveInbox(dirname(path),drivePath)
   const trial=relay(db,drive,fileRoot)
   const fileModes=[fileModel,driveModel]
   function checkFile(job){
+    lastCheck.set(job.id,now())
     const model=job.team[job.wait.index].model
     const result=model===driveModel?drive.transfer(job):exchange(fileRoot,job)
     if(model===driveModel&&result.dir&&!job.wait.published){
@@ -43,15 +60,26 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
       job.wait=next
     }
     const {text,...status}=result
+    status.seconds=schedule.rule(job.team[job.wait.index].agent).seconds
     files.set(job.id,status)
-    if(text&&!busy)respond(job,job.wait.turn,text,model)
+    if(text&&!busy&&!respond(job,job.wait.turn,text,model))
+      status.error='팀장 배분 형식을 확인하세요. 서로 다른 팀원 번호 1, 2와 업무가 필요합니다.'
   }
   function scan(){
     trial.tick()
     if(busy)return
+    for(const [id,next] of [...queued]){
+      if(now()<next)continue
+      const job=find(id)
+      if(job?.wait?.kind!=='shift'){queued.delete(id);continue}
+      void processJob(job)
+      if(busy)return
+    }
     for(const id of [...files.keys()]){
       const job=find(id)
-      if(job?.wait?.kind==='file')checkFile(job)
+      if(job?.wait?.kind==='file'){
+        if(!lastCheck.has(id)||now()-lastCheck.get(id)>=files.get(id).seconds*1000)checkFile(job)
+      }
       else files.delete(id)
       if(busy)break
     }
@@ -63,28 +91,34 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
   let busy=false
   const find=id=>unpack(db.prepare('SELECT * FROM jobs WHERE id=?').get(id))
   function respond(job,turn,text,source){
-    if(!job?.wait||job.wait.turn!==turn||typeof text!=='string'||!text.trim()||
+    if(!job?.wait||!['external','file','note'].includes(job.wait.kind)||job.wait.turn!==turn||typeof text!=='string'||!text.trim()||
       text.length>(job.wait.kind==='note'?400:6000))return false
     const step=job.team[job.wait.index]
     if(job.wait.kind==='note'){
       step.note=text.trim()
       step.ask=false
     }else{
+      if(step.phase==='plan'&&!distribute(job.team,text))return false
       step.text=text.trim()
       step.source=source
     }
-    const done=job.team.at(-1).text
+    const done=!step.phase&&job.team.at(-1).text
     const ok=db.prepare('UPDATE jobs SET team=?, waiting=NULL, output=? WHERE id=? AND waiting=?')
       .run(JSON.stringify(job.team),done||null,job.id,JSON.stringify(job.wait))
     if(!ok.changes)return false
     grants.revoke(job.id)
     files.delete(job.id)
+    lastCheck.delete(job.id)
     if(!done)void processJob(find(job.id))
     return true
   }
   async function processJob(job){
     busy=true
     try{
+      if(job.wait?.kind==='shift'){
+        queued.delete(job.id)
+        db.prepare('UPDATE jobs SET waiting=NULL WHERE id=?').run(job.id)
+      }
       const local=name=>client(name,job.device,stat=>{
         job.metrics.push(stat)
         db.prepare('UPDATE jobs SET metrics=? WHERE id=?').run(JSON.stringify(job.metrics),job.id)
@@ -92,27 +126,34 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
       if(job.team){
         for(const [i,step] of job.team.entries()){
           if(step.text)continue
+          const handoff=step.model===external||fileModes.includes(step.model)
+          if(!step.ask&&defer(job,i,handoff?[step.agent]:[step.agent,'Ollama']))return
+          const prompt=step.ask?null:step.phase?officePrompt(job,i):turnPrompt(job,i)
           if(step.ask||step.model===external||fileModes.includes(step.model)){
             const wait={index:i,turn:randomUUID(),kind:step.ask?'note':fileModes.includes(step.model)?'file':'external',
-              prompt:step.ask?'':turnPrompt(job,i).join('\n\n')}
+              prompt:step.ask?'':prompt.join('\n\n')}
             db.prepare('UPDATE jobs SET waiting=? WHERE id=?').run(JSON.stringify(wait),job.id)
             if(wait.kind==='file')checkFile({...job,wait})
             return
           }
           const before=job.metrics.length
-          step.text=await local(step.model).generate(...turnPrompt(job,i))
+          step.text=await local(step.model).generate(...prompt,step.phase==='plan'?planSchema:undefined)
+          if(step.phase==='plan'&&!distribute(job.team,step.text))throw Error('응답 형식 오류 · 팀장이 두 팀원의 업무를 구분하지 못했습니다. 다시 실행하세요.')
           if(job.metrics.length>before)step.stat=job.metrics.at(-1)
           db.prepare('UPDATE jobs SET team=?,output=? WHERE id=?').run(
-            JSON.stringify(job.team),i===job.team.length-1?step.text:null,job.id)
+            JSON.stringify(job.team),!step.phase&&i===job.team.length-1?step.text:null,job.id)
         }
+        if(job.team[0].phase==='plan')pause(job,{kind:'approval',turn:randomUUID(),index:job.team.length-1})
         return
       }
       let feedback=job.review
       if(!feedback){
+        if(defer(job,0,[job.reviewer==='Gemini'?'Gemini':'Ollama']))return
         feedback=job.reviewer==='Gemini'?await cloud().review(job.input,prompts[0]):
           await local(job.reviewer).generate(prompts[0],job.input)
         db.prepare('UPDATE jobs SET review=? WHERE id=?').run(feedback,job.id)
       }
+      if(defer(job,1,['Ollama']))return
       const text=await local(job.writer).generate(prompts[1],JSON.stringify({요청:job.input,검토의견:feedback}))
       db.prepare('UPDATE jobs SET output=? WHERE id=?').run(text,job.id)
     }catch(e){
@@ -143,13 +184,21 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
       if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(row=>({...unpack(row),file:files.get(row.id)})))
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
       if(req.method==='GET'&&url==='/relay')return send(trial.status())
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method==='GET'&&url==='/shifts')return send(schedule.list())
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/shifts'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/shifts'){
+        if(!schedule.save(body))return fail('이름, 시간, 한도와 확인 주기를 확인하세요.')
+        for(const id of queued.keys())queued.set(id,0)
+        lastCheck.clear()
+        scan()
+        return send(schedule.list())
+      }
       if(url==='/relay'){
         const result=trial.act(body)
         if(!result||result.error)return fail(result?.error||'검증 상태가 바뀌었어요. 다시 확인하세요.',409)
@@ -181,16 +230,43 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
         return send({accepted:true})
       }
       if(busy)return fail('진행 중인 작업이 있습니다.',409)
+      if(body.decision){
+        const job=find(body.id)
+        if(!job?.wait||job.wait.turn!==body.turn)return fail('이미 처리된 요청입니다.',409)
+        if(body.decision==='cancel'&&job.wait.kind==='shift'){
+          queued.delete(job.id)
+          db.prepare("UPDATE jobs SET waiting=NULL,error='예약 취소됨' WHERE id=?").run(job.id)
+          return send({id:job.id})
+        }
+        if(job.wait.kind!=='approval')return fail('승인 대기 상태를 확인하세요.',409)
+        const lead=job.team.at(-1)
+        if(body.decision==='approve'){
+          lead.approvedAt=now()
+          db.prepare('UPDATE jobs SET team=?,output=?,waiting=NULL WHERE id=?').run(JSON.stringify(job.team),lead.text,job.id)
+        }else if(body.decision==='revise'&&typeof body.text==='string'&&body.text.trim()&&body.text.length<=1000){
+          if(lead.model===driveModel&&body.driveConsent!==true)return fail('Drive 전송 동의를 확인하세요.')
+          const {agent,profile,model}=lead
+          job.team.push({agent,profile,model,phase:'report',role:'팀장 · 수정 보고',feedback:body.text.trim()})
+          db.prepare('UPDATE jobs SET team=?,waiting=NULL WHERE id=?').run(JSON.stringify(job.team),job.id)
+          void processJob(find(job.id))
+        }else return fail('수정 사유를 1~1,000자로 입력하세요.')
+        return send({id:job.id})
+      }
       if(body.reply){
+        const current=find(body.reply)
+        if(current?.team?.[0]?.phase==='plan'&&current.wait?.index===0&&['file','external'].includes(current.wait.kind)&&
+          (typeof body.text!=='string'||!distribute([...current.team],body.text)))
+          return fail('두 팀원의 번호와 업무를 요청에 표시된 JSON 형식으로 입력하세요.')
         if(!respond(find(body.reply),body.turn,body.text,'직접 입력'))return fail('이미 처리된 단계이거나 입력이 올바르지 않습니다.',409)
         return send({id:body.reply})
       }
       const job=body.resume?find(body.resume):body
-      if(body.resume && (!(job?.review||job?.team)||job.output||!job.error))return fail('재개할 수 없습니다.')
+      if(body.resume && (!job||job.output||!job.error||job.error==='예약 취소됨'))return fail('재개할 수 없습니다.')
       if(!body.resume && (body.review || body.output || body.error))return fail('요청 형식 오류')
       const device=body.device??job.device??'auto'
       if(!['auto','cpu'].includes(device))return fail('실행 장치를 확인하세요.')
       const team=job.team
+      if(!body.resume&&body.mode==='office'&&!team)return fail('팀을 선택하세요.')
       if(team && !body.resume && (!validTeam(team)||![1,2,3].includes(body.rounds??1)))return fail('담당자 이름, 역할, 토론 횟수를 확인하세요.')
       const {project,input}=job
       const reviewer=team?team[0].model:job.reviewer
@@ -210,7 +286,8 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
       if(body.resume){
         if(!db.prepare('UPDATE jobs SET error=NULL,device=? WHERE id=? AND error IS NOT NULL AND output IS NULL').run(device,id).changes)return fail('이미 처리한 요청입니다.')
       }else{
-        const assignment=team?makePlan(team,body.mode==='debate',body.rounds??1,body.pause===true):null
+        let assignment=team?makePlan(team,body.mode==='debate',body.rounds??1,body.pause===true):null
+        if(body.mode==='office')assignment=officeTeam(assignment)
         db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device) VALUES(?,?,?,?,?,?,?,?)')
           .run(id,project.trim(),input,reviewer,writer,Date.now(),JSON.stringify(assignment),device)
       }
@@ -221,6 +298,7 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
   server.on('listening',()=>db.exec("UPDATE jobs SET error='서버가 중단됐습니다.' WHERE output IS NULL AND error IS NULL AND waiting IS NULL"))
   let timer
   server.on('listening',()=>{
+    for(const row of db.prepare("SELECT id,waiting FROM jobs WHERE json_extract(waiting,'$.kind')='shift' ORDER BY created").all())queued.set(row.id,JSON.parse(row.waiting).next)
     for(const row of db.prepare("SELECT id FROM jobs WHERE json_extract(waiting,'$.kind')='file'").all())files.set(row.id,{})
     scan()
     timer=setInterval(scan,1000)

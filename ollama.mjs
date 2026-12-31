@@ -36,10 +36,10 @@ export function ollama(request = fetch, selected = model, device='auto', record=
         !/cloud|embed/i.test(m.name) && (!m.capabilities || m.capabilities.includes('completion')))
         .map(m=>m.name)
     },
-    async generate(instruction, input) {
+    async generate(instruction, input, schema) {
       const result=await complete(call,selected,
         [{role:'system',content:instruction},{role:'user',content:input}],
-        {...options,num_predict:768})
+        {...options,num_predict:768},schema)
       if (!result.done || result.done_reason!=='stop' || !result.message?.content?.trim())
         throw Error('응답이 완성되지 않았습니다. 요청을 더 짧게 작성해 주세요.')
       const running=await this.running().catch(()=>[])

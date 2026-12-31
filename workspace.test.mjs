@@ -149,6 +149,113 @@ test('debate: independent views, shared rebuttals and moderator summary, resume 
 
 import {tickets} from './handoff.mjs'
 const manualTeam=members.map(m=>({...m,model:'외부 인계'}))
+const plan=JSON.stringify([{member:2,task:'목차 구성'},{member:1,task:'근거 확인'}])
+test('office manager controls assignment order and only owner finalizes revised report',async t=>{
+  const {post,list}=await harness(t)
+  const {id}=await (await post({...sample,team:manualTeam,mode:'office'})).json()
+  const current=async()=> (await list())[0]
+  const reply=async text=>post({reply:id,turn:(await current()).wait.turn,text})
+  assert.equal((await reply('[{"member":2,"task":"x"},{"member":2,"task":"y"}]')).status,400)
+  assert.equal((await reply(plan)).status,200)
+  assert.equal((await current()).team[1].agent,'Dots')
+  assert.match((await current()).wait.prompt,/목차 구성/)
+  await reply('초안')
+  assert.match((await current()).wait.prompt,/초안/)
+  await reply('검토 완료')
+  assert.match((await current()).wait.prompt,/검토 완료/)
+  await reply('보고서')
+  const draft=await current()
+  assert.equal(draft.wait.kind,'approval')
+  assert.equal(draft.output,null)
+  assert.equal((await reply('승인')).status,409)
+  const old={id,turn:draft.wait.turn,decision:'approve'}
+  await post({...old,decision:'revise',text:'제목 수정'})
+  assert.match((await current()).wait.prompt,/제목 수정/)
+  await reply('수정 완료')
+  assert.equal((await post(old)).status,409)
+  const approval={...old,turn:(await current()).wait.turn}
+  assert.equal((await post(approval)).status,200)
+  assert.equal((await current()).output,'수정 완료')
+  assert.equal((await post(approval)).status,409)
+})
+test('Gemini work waits for its window, and saving new hours releases it once',async t=>{
+  const {base,stats,post,list}=await harness(t)
+  const set=rule=>fetch(base+'/shifts',{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify([rule])})
+  const hour=(new Date().getHours()+3)%24
+  const fmt=h=>String(h%24).padStart(2,'0')+':00'
+  const rule={name:'Gemini',start:fmt(hour),end:fmt(hour+1),limit:1,seconds:300}
+  await set(rule)
+  const job={...sample,reviewer:'Gemini',consent:true}
+  await post(job)
+  assert.equal(stats.reviews,0)
+  assert.equal((await list())[0].wait.name,'Gemini')
+  await set({...rule,end:rule.start})
+  assert.equal(stats.reviews,1)
+  assert.equal((await list())[0].output,'완성')
+  await post(job)
+  assert.equal(stats.reviews,1)
+  assert.match((await list())[0].wait.reason,/한도/)
+})
+test('file check cadence delays collection but never charges for polling',async t=>{
+  let clock=Date.now()
+  const root=mkdtempSync(join(tmpdir(),'cadence-'))
+  const server=workspace({path:join(root,'jobs.sqlite'),now:()=>clock})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(async()=>{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true})})
+  const origin='http://127.0.0.1:'+server.address().port
+  const send=(path,data)=>fetch(origin+path,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)})
+  const first=async path=>(await (await fetch(origin+path)).json())[0]
+  await send('/shifts',[{name:'피클',start:'00:00',end:'00:00',limit:1,seconds:120}])
+  await send('/jobs',{...sample,team:members.map(s=>({...s,model:'파일 인계'}))})
+  const j=await first('/jobs')
+  writeFileSync(join(j.file.dir,'reply.json'),JSON.stringify({turn:j.wait.turn,text:'기획'}))
+  clock+=119000
+  await new Promise(r=>setTimeout(r,1300))
+  assert.equal((await first('/jobs')).wait.index,0)
+  clock+=1000
+  await new Promise(r=>setTimeout(r,1300))
+  assert.equal((await first('/jobs')).wait.index,1)
+  assert.equal((await first('/shifts')).used,1)
+})
+test('office uses local structured plan and holds the report at quota until next day',async t=>{
+  let clock=new Date(2026,1,2,23,55).getTime()
+  let calls=0
+  const root=mkdtempSync(join(tmpdir(),'shifts-'))
+  let server,base
+  async function start(){
+    server=workspace({path:join(root,'shifts.db'),now:()=>clock,client:()=>({models:async()=>['qwen'],
+      generate:async (instruction,input,schema)=>{calls++;return schema?plan:'결과'+calls}})})
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    base='http://127.0.0.1:'+server.address().port
+  }
+  const close=()=>new Promise(r=>server.close(r))
+  t.after(async()=>{if(server.listening)await close();rmSync(root,{recursive:true,force:true})})
+  await start()
+  const send=(path,data)=>fetch(base+path,{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(data)})
+  const first=async(path='/jobs')=>(await (await fetch(base+path)).json())[0]
+  const config={name:'피클',start:'23:00',end:'06:00',limit:1,seconds:30}
+  assert.equal((await send('/shifts',[{...config,seconds:0}])).status,400)
+  assert.equal((await send('/shifts',[config])).status,200)
+  await send('/jobs',{...sample,team:members,mode:'office'})
+  assert.equal(calls,3)
+  assert.equal((await first()).wait.kind,'shift')
+  assert.equal((await first('/shifts')).used,1)
+  await close()
+  clock+=6*60000
+  await start()
+  assert.equal((await first()).wait.kind,'approval')
+  assert.equal(calls,4)
+  assert.equal((await first('/shifts')).used,1)
+  clock=new Date(2026,1,3,6,0).getTime()
+  await send('/shifts',[{...config,limit:0}])
+  await send('/jobs',{...sample,team:members,mode:'office'})
+  const paused=await first()
+  assert.match(paused.wait.reason,/근무/)
+  assert.equal((await send('/jobs',{decision:'cancel',id:paused.id,turn:paused.wait.turn})).status,200)
+  assert.equal((await first()).error,'예약 취소됨')
+})
 test('DriveFS permits zero links only for regular Drive files',()=>{
   const stat={isFile:()=>true,nlink:0}
   assert.equal(validFile(stat,true),true)
