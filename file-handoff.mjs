@@ -41,7 +41,11 @@ function exchangeFiles(root,job,parts,drive){
     }
     const path=join(dir,'request.json')
     const stat=lstatSync(path,{throwIfNoEntry:false})
-    if(!stat&&published)return missing
+    if(job.wait.prepare){
+      if(stat||lstatSync(join(dir,'reply.json'),{throwIfNoEntry:false}))return {error:'이미 사용한 테스트 폴더입니다.'}
+      return {dir}
+    }
+    if(!stat&&(published||job.wait.relay&&job.wait.published))return missing
     if(!stat)writeFileSync(path,request,{flag:'wx'})
     else if(!validFile(stat,drive)||stat.size!==Buffer.byteLength(request)||readFileSync(path,'utf8')!==request)
       return {error:'요청 파일이 변경됐어요. 원본을 확인하거나 직접 답변을 입력하세요.'}

@@ -7,6 +7,56 @@ import {mkdtempSync,readFileSync,writeFileSync,rmSync,renameSync,existsSync} fro
 import {validFile} from './file-handoff.mjs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
+import {relay} from './collaboration-check.mjs'
+import {driveInbox} from './drive-handoff.mjs'
+
+test('relay prepares empty folders, checks fresh replies, preserves context, records intervention and expires',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'relay-'))
+  const mount=mkdtempSync(join(dir,'drive-'))
+  const db=new DatabaseSync(':memory:')
+  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true})})
+  for(const path of [dir,mount])for(const agent of ['pickle','muse'])
+    writeFileSync(join(path,agent+'-check-043.txt'),'123456 123 456')
+  let now=1000
+  const open=()=>relay(db,driveInbox(dir,mount),join(dir,'local'),()=>now)
+  let check=open()
+  const {id,team}=check.act({action:'prepare'})
+  const folders=team.map((s,i)=>i===2?s.folder:join(mount,...s.folder.split('/').slice(1)))
+  const request=i=>join(folders[i],'request.json')
+  assert.ok(folders.every((d,i)=>existsSync(d)&&!existsSync(request(i))))
+  assert.equal(check.act({action:'start',id:'wrong'}),null)
+  check.act({action:'start',id})
+  for(let i=0;i<3;i++){
+    const data=JSON.parse(readFileSync(request(i),'utf8'))
+    const prompt=JSON.parse(data.prompt)
+    assert.equal(prompt.참고자료.length,i)
+    if(i)assert.match(prompt.참고자료.at(-1),new RegExp('예제'+(i-1)))
+    if(i<2)assert.ok(!existsSync(request(i+1)))
+    const reply=text=>writeFileSync(join(folders[i],'reply.json'),JSON.stringify({turn:data.turn,text}))
+    reply('잘못된 답변')
+    check.tick()
+    assert.equal(check.status().index,i)
+    assert.match(check.status().team[i].error,/확인 번호/)
+    if(i===1){
+      assert.equal(check.act({action:'manual',id,index:0}),null)
+      check.act({action:'manual',id,index:i})
+    }
+    reply(prompt.작성규칙.match(/\d{6}/)[0]+' 예제'+i)
+    now+=100
+    check=open()
+    check.tick()
+  }
+  assert.equal(check.status().state,'complete')
+  assert.equal(check.status().team[1].manual,true)
+  const next=check.act({action:'prepare'})
+  check.act({action:'start',id:next.id})
+  now+=900000
+  check.tick()
+  assert.equal(check.status().state,'expired')
+  const last=check.act({action:'prepare'})
+  assert.equal(check.act({action:'stop',id:last.id}).state,'stopped')
+})
 
 test('Dots file check distinguishes pending, incorrect and matching replies',t=>{
   const root=mkdtempSync(join(tmpdir(),'dots-test-'))

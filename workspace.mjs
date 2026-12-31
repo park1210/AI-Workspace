@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url'
 import {resolve,dirname} from 'node:path'
 import {fileModel,exchange} from './file-handoff.mjs'
 import {driveInbox,driveModel} from './drive-handoff.mjs'
+import {relay} from './collaboration-check.mjs'
 import {execFile} from 'node:child_process'
 import {geminiStatus,localGemini} from './gemini.mjs'
 import {ollama} from './ollama.mjs'
@@ -29,6 +30,7 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
   const fileRoot=resolve(dirname(path),'handoffs')
   const files=new Map()
   const drive=driveInbox(dirname(path),drivePath)
+  const trial=relay(db,drive,fileRoot)
   const fileModes=[fileModel,driveModel]
   function checkFile(job){
     const model=job.team[job.wait.index].model
@@ -45,6 +47,7 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
     if(text&&!busy)respond(job,job.wait.turn,text,model)
   }
   function scan(){
+    trial.tick()
     if(busy)return
     for(const id of [...files.keys()]){
       const job=find(id)
@@ -139,13 +142,19 @@ export function workspace({path=':memory:',drivePath,client=(name,device,record)
       }
       if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(row=>({...unpack(row),file:files.get(row.id)})))
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method==='GET'&&url==='/relay')return send(trial.status())
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/relay'){
+        const result=trial.act(body)
+        if(!result||result.error)return fail(result?.error||'검증 상태가 바뀌었어요. 다시 확인하세요.',409)
+        return send(result)
+      }
       if(url==='/drive-check')return send({match:drive.verify(body.agent,body.value)})
       if(url==='/dots-check'){
         if(body.action==='start')return send(probe.start())
