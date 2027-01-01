@@ -191,7 +191,20 @@ const dashboard={
    for(const m of members.slice(1))people.append(node(isDebate?'참여자':m.role||'팀원',m.agent))
    chart.append(people);org.append(chart)
   }else org.append(el('p','팀을 지정하고 프로젝트 팀 저장을 눌러 주세요.','dash-empty'))
-  left.append(work);right.append(staff,org)
+  const drivePanel=card()
+  drivePanel.append(heading('Drive 자동 확인',button('검증 보기',()=>$('watch').click(),'secondary')))
+  for(const r of watchRows){
+   const row=el('div','','desk-row')
+   const desk=inboxes.find(d=>d.agent===r.agent)
+   const count=r.steps?.filter(s=>s.received).length||0
+   const label=r.manual?'수동 개입':r.confirmed?'추가 지시 없음 · 사용자 확인':
+    ({idle:'미검증',ready:'안내 대기',running:'정답 수신 '+count+'/2',complete:'2건 수신 · 앱 기록 확인 필요',expired:'종료 · '+count+'/2',stopped:'중지',unsupported:'예약 불가'})[r.state]
+   row.append(el('strong',r.agent),el('span',label,'pill '+(r.confirmed?'on':'wait')),
+    el('small',desk?desk.project+' · 수신함 '+new Date(desk.expires).toLocaleString('ko-KR')+'까지':'열린 업무 수신함 없음'))
+   drivePanel.append(row)
+  }
+  drivePanel.append(button('휴대폰용 현황 저장',mobileSummary,'secondary'))
+  left.append(work);right.append(drivePanel,staff,org)
   grid.append(left,right)
   const compact=j=>{
    const item=button('',()=>navigate(j.project,j.id),'ticket-card')

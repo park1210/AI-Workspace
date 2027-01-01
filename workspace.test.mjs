@@ -11,6 +11,162 @@ import {DatabaseSync} from 'node:sqlite'
 import {relay} from './collaboration-check.mjs'
 import {driveInbox} from './drive-handoff.mjs'
 import {runInNewContext} from 'node:vm'
+import {watch} from './drive-watch.mjs'
+import {desks} from './drive-desk.mjs'
+
+function sandboxDrive(t){
+  const dir=mkdtempSync(join(tmpdir(),'drive-watch-'))
+  const mount=mkdtempSync(join(dir,'mount-'))
+  const db=new DatabaseSync(':memory:')
+  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true})})
+  for(const path of [dir,mount])for(const agent of ['pickle','muse'])
+    writeFileSync(join(path,agent+'-check-043.txt'),'123456 123 456')
+  return {dir,mount,db,drive:driveInbox(dir,mount)}
+}
+
+test('watch publishes unseen challenges on different ticks, restores, checks digits and keeps agents independent',t=>{
+  const {db,drive,mount}=sandboxDrive(t)
+  let clock=10000
+  const open=()=>watch(db,drive,()=>clock)
+  let w=open()
+  const agent='피클'
+  assert.equal(w.act({agent,action:'prepare',minutes:1}),null)
+  const [{id}]=w.act({agent,action:'prepare',minutes:5})
+  const folder=join(mount,'pickle',id)
+  assert.ok(existsSync(folder))
+  assert.equal(w.act({agent,action:'start',id:'old'}),null)
+  const [,m]=w.act({agent:'뮤즈',action:'prepare'})
+  w.act({agent:'뮤즈',id:m.id,action:'start'})
+  w.act({agent,action:'start',id})
+  const steps=()=>JSON.parse(db.prepare('SELECT data FROM drive_watch WHERE agent=?').get(agent).data).steps
+  clock+=14999
+  w.tick()
+  assert.ok(steps().every(s=>!s.turn))
+  clock++
+  w.tick()
+  const [a,b]=steps()
+  assert.ok(a.sent&&!b.turn)
+  const reply=(s,value)=>writeFileSync(join(folder,s.turn,'reply.json'),JSON.stringify({turn:s.turn,text:String(value)}))
+  reply(a,0)
+  w.tick()
+  assert.match(w.status()[0].steps[0].error,/불일치/)
+  reply(a,a.a+a.b)
+  w=open();w.tick()
+  assert.ok(w.status()[0].steps[0].received)
+  assert.ok(!JSON.stringify(w.status()).includes(a.turn))
+  clock+=345000
+  w.tick()
+  const second=steps()[1]
+  assert.notEqual(a.turn,second.turn)
+  reply(second,second.a+second.b)
+  w.tick()
+  assert.equal(w.status()[0].state,'complete')
+  assert.equal(w.act({agent,action:'confirm',id})[0].confirmed,true)
+  assert.equal(w.act({agent,action:'manual',id})[0].confirmed,false)
+  assert.equal(w.act({agent,action:'confirm',id}),null)
+  clock+=900000
+  w.tick()
+  assert.equal(w.status()[1].state,'expired')
+})
+
+test('desk cannot be rebound across projects, replacements or expiry',t=>{
+  const {db,drive}=sandboxDrive(t)
+  let clock=1000
+  const d=desks(db,drive,()=>clock)
+  const opts={agent:'피클',project:'A',minutes:5,checks:2,action:'open'}
+  const member={agent:'피클',model:'Drive 인계'}
+  assert.equal(d.act({...opts,minutes:0}),false)
+  assert.ok(d.act(opts))
+  assert.equal(d.act(opts),false)
+  const {id}=d.active()[0]
+  const job={project:'A',desks:JSON.stringify([id])}
+  assert.equal(d.bind([id],'B',[member]),null)
+  assert.equal(d.bind([id],'A',[{...member,model:'파일 인계'}]),null)
+  assert.deepEqual(d.bind([id],'A',[member]),[id])
+  assert.equal(d.route(job,member),id)
+  assert.equal(d.act({...opts,id:'stale',action:'close'}),false)
+  assert.equal(d.act({...opts,id,action:'close'}),true)
+  assert.ok(d.act(opts))
+  assert.equal(d.route(job,member),undefined)
+  clock+=600000
+  assert.equal(d.active().length,0)
+})
+
+test('watch stop and unsupported decisions leave future turns unpublished',t=>{
+  const {db,drive}=sandboxDrive(t)
+  let clock=5000
+  const w=watch(db,drive,()=>clock)
+  for(const [agent,action] of [['뮤즈','stop'],['피클','unsupported']]){
+    const {id}=w.act({action:'prepare',agent}).find(r=>r.agent===agent)
+    w.act({action:'start',agent,id})
+    w.act({action,agent,id})
+  }
+  clock+=400000
+  w.tick()
+  assert.ok(w.status().every(r=>r.steps.every(s=>!s.sent)))
+})
+
+test('session routes only authorized jobs to the same Drive folder and keeps published turns readable after close',async t=>{
+  const {dir,mount}=sandboxDrive(t)
+  const server=workspace({path:join(dir,'jobs.sqlite'),drivePath:mount})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const base='http://127.0.0.1:'+server.address().port
+  const api=(path,body)=>fetch(base+path,body?{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(body)}:{})
+  try{
+    const agent='피클',project='비공개'
+    const team=[{agent,model:'Drive 인계'},{agent:'뮤즈',model:'외부 인계'},{agent:'Dots',model:'파일 인계'}]
+    const [desk]=await (await api('/desks',{action:'open',agent,project,minutes:5,checks:4})).json()
+    const job={team,project,input:'내부 자료',mode:'roles',desks:[desk.id],driveConsent:true}
+    assert.equal((await api('/jobs',{...job,driveConsent:false})).status,400)
+    assert.equal((await api('/jobs',{...job,project:'타 프로젝트'})).status,409)
+    for(let i=0;i<2;i++)assert.equal((await api('/jobs',job)).status,202)
+    const jobs=async()=> (await api('/jobs')).json()
+    const [a,b]=await jobs()
+    for(const j of [a,b])assert.equal(j.file.dir,join(mount,'pickle',desk.id,j.wait.turn))
+    assert.notEqual(a.wait.turn,b.wait.turn)
+    await api('/desks',{agent,action:'close',id:desk.id})
+    assert.equal((await api('/jobs',job)).status,409)
+    const {id}=await (await api('/jobs',{...job,desks:[]})).json()
+    const fresh=(await jobs()).find(j=>j.id===id)
+    assert.equal(fresh.file.dir,join(mount,'pickle',id,fresh.wait.turn))
+    writeFileSync(join(a.file.dir,'reply.json'),JSON.stringify({turn:a.wait.turn,text:'내부 답변'}))
+    for(let n=0;n<40&&(await jobs()).find(j=>j.id===a.id).wait.index===0;n++)await new Promise(r=>setTimeout(r,100))
+    assert.equal((await jobs()).find(j=>j.id===a.id).wait.index,1)
+    assert.equal((await api('/snapshot',{})).status,400)
+    const {file}=await (await api('/snapshot',{driveConsent:true})).json()
+    const report=readFileSync(join(mount,file.split('/').at(-1)),'utf8')
+    assert.match(report,/응답 대기  3건/)
+    assert.doesNotMatch(report,/비공개|내부|피클|뮤즈|Dots/)
+  }finally{await new Promise(r=>server.close(r))}
+})
+
+test('unpublished handoff leaves a closed desk if Drive reconnects later',async t=>{
+  const {dir,mount}=sandboxDrive(t)
+  const server=workspace({path:join(dir,'jobs.sqlite'),drivePath:mount})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const origin='http://127.0.0.1:'+server.address().port
+  const send=(path,data)=>fetch(origin+path,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)})
+  const get=async()=> (await (await fetch(origin+'/jobs')).json())[0]
+  try{
+    const project='A',agent='피클'
+    const [desk]=await (await send('/desks',{action:'open',agent,project,minutes:5,checks:3})).json()
+    const team=[{agent:'뮤즈',model:'외부 인계'},{agent,model:'Drive 인계'},{agent:'Dots',model:'외부 인계'}]
+    const {id}=await (await send('/jobs',{project,input:'테스트',team,desks:[desk.id],driveConsent:true})).json()
+    const file=join(mount,'pickle-check-043.txt')
+    renameSync(file,file+'.offline')
+    await send('/jobs',{reply:id,turn:(await get()).wait.turn,text:'기획안'})
+    const blocked=await get()
+    assert.equal(blocked.wait.desk,desk.id)
+    assert.ok(!blocked.wait.published)
+    await send('/desks',{agent,action:'close',id:desk.id})
+    renameSync(file+'.offline',file)
+    for(let n=0;n<40&&!(await get()).wait.published;n++)await new Promise(r=>setTimeout(r,100))
+    assert.equal((await get()).file.dir,join(mount,'pickle',id,blocked.wait.turn))
+    assert.ok(!existsSync(join(mount,'pickle',desk.id,blocked.wait.turn)))
+  }finally{await new Promise(r=>server.close(r))}
+})
 
 test('dashboard separates substitutes, counts return and recheck, recommends after three originals',()=>{
   const stats=runInNewContext(readFileSync(new URL('./web/dashboard.js',import.meta.url),'utf8')+'\nperformanceStats')

@@ -7,6 +7,8 @@ import {resolve,dirname} from 'node:path'
 import {fileModel,exchange} from './file-handoff.mjs'
 import {driveInbox,driveModel} from './drive-handoff.mjs'
 import {relay} from './collaboration-check.mjs'
+import {watch} from './drive-watch.mjs'
+import {desks} from './drive-desk.mjs'
 import {execFile} from 'node:child_process'
 import {geminiStatus,localGemini} from './gemini.mjs'
 import {ollama} from './ollama.mjs'
@@ -59,12 +61,23 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
     return true
   }
   const drive=driveInbox(dirname(path),drivePath)
+  const detection=watch(db,drive,now)
+  const inbox=desks(db,drive,now)
   const trial=relay(db,drive,fileRoot)
   const reviewTrial=relay(db,drive,fileRoot,now,true)
   const fileModes=[fileModel,driveModel]
   function checkFile(job){
     lastCheck.set(job.id,now())
-    const model=job.team[job.wait.index].model
+    const step=job.team[job.wait.index]
+    const model=step.model
+    // A disconnected drive may recover after this desk has already closed.
+    if(job.wait.desk&&!job.wait.published&&inbox.route(job,step)!==job.wait.desk){
+      const {desk,...next}=job.wait
+      const saved=db.prepare('UPDATE jobs SET waiting=? WHERE id=? AND waiting=?')
+        .run(JSON.stringify(next),job.id,JSON.stringify(job.wait))
+      if(!saved.changes)return
+      job.wait=next
+    }
     const result=model===driveModel?drive.transfer(job):exchange(fileRoot,job)
     if(model===driveModel&&result.dir&&!job.wait.published){
       const next={...job.wait,published:true}
@@ -80,6 +93,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       status.error=job.team[job.wait.index].phase==='review'?reviewError:'팀장 배분 형식을 확인하세요. 서로 다른 팀원 번호 1, 2와 업무가 필요합니다.'
   }
   function scan(){
+    detection.tick()
     trial.tick()
     reviewTrial.tick()
     if(busy)return
@@ -98,7 +112,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(busy)break
     }
   }
-  for(const name of ['team','device','metrics','waiting','reviewSource','due']){
+  for(const name of ['team','device','metrics','waiting','reviewSource','due','desks']){
     if(!columns.some(c=>c.name===name)) db.exec('ALTER TABLE jobs ADD COLUMN '+name+' TEXT')
   }
   for(const name of ['priority','finished']){
@@ -157,6 +171,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
           if(step.ask||handoff){
             const wait={index:i,turn:randomUUID(),kind:step.ask?'note':fileModes.includes(step.model)?'file':'external',
               prompt:step.ask?'':prompt.join('\n\n')}
+            if(handoff)wait.desk=inbox.route(job,step)
             db.prepare('UPDATE jobs SET waiting=?,team=? WHERE id=?').run(JSON.stringify(wait),JSON.stringify(job.team),job.id)
             if(wait.kind==='file')checkFile({...job,wait})
             return
@@ -218,15 +233,29 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
       if(req.method==='GET'&&url==='/relay')return send(trial.status())
       if(req.method==='GET'&&url==='/review-check')return send(reviewTrial.status())
+      if(req.method==='GET'&&url==='/watch')return send(detection.status())
+      if(req.method==='GET'&&url==='/desks')return send(inbox.active())
       if(req.method==='GET'&&url==='/shifts')return send(roster())
       if(req.method==='GET'&&url==='/teams')return send(db.prepare('SELECT * FROM project_teams').all().map(r=>[r.project,JSON.parse(r.settings)]))
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/review-check','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/review-check','/watch','/desks','/snapshot','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/snapshot'){
+        if(body.driveConsent!==true)return fail('Drive 저장 동의가 필요합니다.')
+        const jobs=db.prepare('SELECT id,output IS NOT NULL AS output,error IS NOT NULL AS error,waiting FROM jobs')
+          .all().map(row=>({...row,wait:JSON.parse(row.waiting),file:files.get(row.id)}))
+        const file=drive.snapshot(jobs,now())
+        return file?send({file}):fail('전용 Drive 폴더와 동기화를 확인하세요.',409)
+      }
+      if(url==='/desks')return inbox.act(body)?send(inbox.active()):fail('수신함 설정과 Drive 연결 상태를 확인하세요.',409)
+      if(url==='/watch'){
+        const result=detection.act(body)
+        return result&&!result.error?send(result):fail(result?.error||'검증 상태를 다시 확인하세요.',409)
+      }
       if(url==='/teams'){
         const {project,members,mode,rounds,pause,reworkLimit=2}=body
         if(!validLimit(reworkLimit))return fail('자동 재작업은 0~5회로 설정하세요.')
@@ -347,9 +376,11 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
         if(!db.prepare('UPDATE jobs SET error=NULL,device=? WHERE id=? AND error IS NOT NULL AND output IS NULL').run(device,id).changes)return fail('이미 처리한 요청입니다.')
       }else{
         let assignment=team?makePlan(team,body.mode==='debate',body.rounds??1,body.pause===true):null
+        const ids=inbox.bind(body.desks,project.trim(),assignment)
+        if(!ids)return fail('수신함이 만료되었거나 프로젝트와 담당자가 다릅니다.',409)
         if(body.mode==='office')assignment=officeTeam(assignment,body.reworkLimit)
-        db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device,priority,due) VALUES(?,?,?,?,?,?,?,?,?,?)')
-          .run(id,project.trim(),input,reviewer,writer,now(),JSON.stringify(assignment),device,priority,due)
+        db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device,priority,due,desks) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+          .run(id,project.trim(),input,reviewer,writer,now(),JSON.stringify(assignment),device,priority,due,ids.length?JSON.stringify(ids):null)
       }
       void processJob(find(id))
       send({id},202)

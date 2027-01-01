@@ -17,9 +17,22 @@ export function validFile(stat,drive){
 }
 export function exchange(root,job,drive=false){
   const parts=[folder(job.team[job.wait.index].agent)]
-  if(drive)parts.push(job.id)
+  if(drive)parts.push(job.wait.desk||job.id)
   const result=exchangeFiles(root,job,parts,drive)
   return {...result,box:parts.join('/')}
+}
+// Create only the parent. Neither future turn ID is visible when scheduling starts.
+export function prepareBox(root,agent,id){
+  const parts=[folder(agent),id]
+  let dir=resolve(root)
+  try{
+    for(const part of parts){
+      dir=join(dir,part)
+      if(!lstatSync(dir,{throwIfNoEntry:false}))mkdirSync(dir)
+      if(!lstatSync(dir).isDirectory())throw Error()
+    }
+    return parts.join('/')
+  }catch{return null}
 }
 function exchangeFiles(root,job,parts,drive){
   const {index,turn,prompt}=job.wait

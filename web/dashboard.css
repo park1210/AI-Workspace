@@ -1,4 +1,13 @@
 #overview{margin-top:14px}
+.desk-row{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:5px 8px;margin:14px 0}
+.desk-row .pill{justify-self:end;white-space:normal}
+.desk-row small{grid-column:1/-1}
+.file-transfer select{appearance:auto;background:#fff;border:1px solid #bdcec6;border-radius:8px;padding:7px;margin-right:6px}
+#deskTools{margin:12px 0;background:#f1f7f4;border:1px solid #c7e0d4;border-radius:12px;padding:14px;color:#15584b}
+#deskTools small{display:block;margin:6px 0;color:#506d64}
+#deskChoices label,.file-transfer label{display:flex;gap:8px;align-items:center;margin:8px 0}
+#deskChoices input{width:auto;accent-color:#126854}
+.file-transfer input[type=number]{width:80px;border:1px solid #a0c3b4;border-radius:6px;padding:4px}
 .score-row{padding:15px 0;border-top:1px solid #e1ebe6;margin-top:12px;overflow-wrap:anywhere}
 .score-row p{margin:6px 0}
 .score-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));gap:10px;margin-top:10px}

@@ -1,7 +1,7 @@
 import {readFileSync,lstatSync} from 'node:fs'
 import {join,isAbsolute} from 'node:path'
-import {exchange} from './file-handoff.mjs'
-import {randomInt} from 'node:crypto'
+import {exchange,prepareBox} from './file-handoff.mjs'
+import {randomInt,randomUUID} from 'node:crypto'
 import {mkdirSync,writeFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {resolve} from 'node:path'
@@ -58,7 +58,31 @@ export function driveInbox(local,configured=process.env.AI_WORKSPACE_DRIVE){
     const result=exchange(root,job,true)
     return {...result,box:join(name,result.box||'').replaceAll('\\','/')}
   }
-  return {status,transfer,verify}
+  function prepare(agent,id){
+    const {root}=status()
+    const box=root&&prepareBox(root,agent,id)
+    return box?name+'/'+box:null
+  }
+  // Export only aggregate counts, never a database, prompt, path, name or reply.
+  function snapshot(jobs,now){
+    const {root}=status()
+    if(!root)return null
+    const counts={'진행':0,'응답 대기':0,'근무 예약':0,'사장 결재':0,'확인 필요':0,'완료':0}
+    for(const j of jobs){
+      const state=j.output?'완료':j.error||j.file?.error?'확인 필요':
+        ['approval','escalation'].includes(j.wait?.kind)?'사장 결재':j.wait?.kind==='shift'?'근무 예약':j.wait?'응답 대기':'진행'
+      counts[state]++
+    }
+    const date=new Date(now)
+    const file='status-'+date.toISOString().replace(/[:.]/g,'-')+'-'+randomUUID().slice(0,8)+'.txt'
+    const text=['AI Workspace · 전체 업무 현황',date.toLocaleString('ko-KR')+' (PC 시각)','',
+      ...Object.entries(counts).map(([label,n])=>label+'  '+n+'건'),'','저장 시점 기준입니다. 결재 및 상세 확인은 PC에서 진행하세요.'].join('\r\n')
+    try{
+      writeFileSync(join(root,file),text,{flag:'wx'})
+      return name+'/'+file
+    }catch{return null}
+  }
+  return {status,transfer,verify,prepare,snapshot}
 }
 
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
