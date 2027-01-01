@@ -21,7 +21,9 @@ import {makePlan,turnPrompt,validTeam,external} from './team.mjs'
 import {tickets} from './handoff.mjs'
 import {dotsCheck} from './dots-check.mjs'
 import {shifts} from './shifts.mjs'
-import {officeTeam,officePrompt,distribute,planSchema} from './delegation.mjs'
+import {officeTeam,officePrompt,evaluate,planSchema,reviewSchema} from './delegation.mjs'
+const reviewError='검토 결과에 decision(pass, redo, transfer)과 구체적인 reason이 필요합니다.'
+const order=(a,b)=>(b.priority||0)-(a.priority||0)||(a.due||'9999-12-31').localeCompare(b.due||'9999-12-31')||a.created-b.created
 export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
   db.exec(`CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT, input TEXT, reviewer TEXT, writer TEXT,
@@ -73,15 +75,14 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
     status.seconds=schedule.rule(job.team[job.wait.index].agent).seconds
     files.set(job.id,status)
     if(text&&!busy&&!respond(job,job.wait.turn,text,model))
-      status.error='팀장 배분 형식을 확인하세요. 서로 다른 팀원 번호 1, 2와 업무가 필요합니다.'
+      status.error=job.team[job.wait.index].phase==='review'?reviewError:'팀장 배분 형식을 확인하세요. 서로 다른 팀원 번호 1, 2와 업무가 필요합니다.'
   }
   function scan(){
     trial.tick()
     if(busy)return
-    for(const [id,next] of [...queued]){
-      if(now()<next)continue
-      const job=find(id)
-      if(job?.wait?.kind!=='shift'){queued.delete(id);continue}
+    const ready=[...queued].filter(([,next])=>now()>=next).map(([id])=>find(id)).filter(Boolean).sort(order)
+    for(const job of ready){
+      if(job.wait?.kind!=='shift'){queued.delete(job.id);continue}
       void processJob(job)
       if(busy)return
     }
@@ -94,9 +95,13 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(busy)break
     }
   }
-  for(const name of ['team','device','metrics','waiting','reviewSource']){
+  for(const name of ['team','device','metrics','waiting','reviewSource','due']){
     if(!columns.some(c=>c.name===name)) db.exec('ALTER TABLE jobs ADD COLUMN '+name+' TEXT')
   }
+  for(const name of ['priority','finished']){
+    if(!columns.some(c=>c.name===name))db.exec('ALTER TABLE jobs ADD COLUMN '+name+' INTEGER')
+  }
+  db.exec('CREATE TABLE IF NOT EXISTS project_teams (project TEXT PRIMARY KEY,settings TEXT)')
   const unpack=j=>j && ({...j,wait:JSON.parse(j.waiting),waiting:undefined,team:JSON.parse(j.team),metrics:JSON.parse(j.metrics)||[]})
   let busy=false
   const find=id=>unpack(db.prepare('SELECT * FROM jobs WHERE id=?').get(id))
@@ -108,13 +113,14 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       step.note=text.trim()
       step.ask=false
     }else{
-      if(step.phase==='plan'&&!distribute(job.team,text))return false
+      if(!evaluate(job.team,job.wait.index,text))return false
       step.text=text.trim()
+      step.completedAt=now()
       step.source=source
     }
     const done=!step.phase&&job.team.at(-1).text
-    const ok=db.prepare('UPDATE jobs SET team=?, waiting=NULL, output=? WHERE id=? AND waiting=?')
-      .run(JSON.stringify(job.team),done||null,job.id,JSON.stringify(job.wait))
+    const ok=db.prepare('UPDATE jobs SET team=?, waiting=NULL, output=?, finished=? WHERE id=? AND waiting=?')
+      .run(JSON.stringify(job.team),done||null,done?now():null,job.id,JSON.stringify(job.wait))
     if(!ok.changes)return false
     grants.revoke(job.id)
     files.delete(job.id)
@@ -136,6 +142,10 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(job.team){
         for(const [i,step] of job.team.entries()){
           if(step.text)continue
+          if(step.needsPermission){
+            pause(job,{kind:'escalation',index:i,turn:randomUUID()})
+            return
+          }
           const backup=step.ask?null:await backupFor(step.agent)
           const handoff=!backup&&(step.model===external||fileModes.includes(step.model))
           if(!step.ask&&defer(job,i,backup?['Ollama']:handoff?[step.agent]:[step.agent,'Ollama']))return
@@ -152,11 +162,14 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
             step.source='한도 대체 · '+backup
             db.prepare('UPDATE jobs SET team=? WHERE id=?').run(JSON.stringify(job.team),job.id)
           }else delete step.source
-          step.text=await local(backup||step.model).generate(...prompt,step.phase==='plan'?planSchema:undefined)
-          if(step.phase==='plan'&&!distribute(job.team,step.text))throw Error('응답 형식 오류 · 팀장이 두 팀원의 업무를 구분하지 못했습니다. 다시 실행하세요.')
+          const schema=step.phase==='plan'?planSchema:step.phase==='review'?reviewSchema:undefined
+          step.text=await local(backup||step.model).generate(...prompt,schema)
+          if(!evaluate(job.team,i,step.text))throw Error('응답 형식 오류 · '+(step.phase==='review'?reviewError:'팀장이 두 팀원의 업무를 구분하지 못했습니다.'))
+          step.completedAt=now()
           if(job.metrics.length>before)step.stat=job.metrics.at(-1)
-          db.prepare('UPDATE jobs SET team=?,output=? WHERE id=?').run(
-            JSON.stringify(job.team),!step.phase&&i===job.team.length-1?step.text:null,job.id)
+          const done=!step.phase&&i===job.team.length-1
+          db.prepare('UPDATE jobs SET team=?,output=?,finished=? WHERE id=?').run(
+            JSON.stringify(job.team),done?step.text:null,done?now():null,job.id)
         }
         if(job.team[0].phase==='plan')pause(job,{kind:'approval',turn:randomUUID(),index:job.team.length-1})
         return
@@ -171,7 +184,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       }
       if(defer(job,1,['Ollama']))return
       const text=await local(job.writer).generate(prompts[1],JSON.stringify({요청:job.input,검토의견:feedback}))
-      db.prepare('UPDATE jobs SET output=? WHERE id=?').run(text,job.id)
+      db.prepare('UPDATE jobs SET output=?,finished=? WHERE id=?').run(text,now(),job.id)
     }catch(e){
       db.prepare('UPDATE jobs SET error=? WHERE id=?').run(/^(Gemini|Ollama|응답|로컬|\.env)/.test(e.message)?e.message:'작업 처리에 실패했습니다.',job.id)
     }finally{busy=false}
@@ -201,13 +214,21 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
       if(req.method==='GET'&&url==='/relay')return send(trial.status())
       if(req.method==='GET'&&url==='/shifts')return send(roster())
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/shifts'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method==='GET'&&url==='/teams')return send(db.prepare('SELECT * FROM project_teams').all().map(r=>[r.project,JSON.parse(r.settings)]))
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/teams'){
+        const {project,members,mode,rounds,pause}=body
+        if(typeof project!=='string'||!project.trim()||project.length>40||!validTeam(members)||
+          !['office','roles','debate'].includes(mode)||![1,2,3].includes(Number(rounds)))return fail('팀 구성을 확인하세요.')
+        db.prepare('INSERT OR REPLACE INTO project_teams VALUES(?,?)').run(project,JSON.stringify({members:makePlan(members,false),mode,rounds:Number(rounds),pause:pause===true}))
+        return send({saved:true})
+      }
       if(url==='/shifts'){
         if(Array.isArray(body)&&body.some(r=>r?.backup)){
           const models=await client().models().catch(()=>[])
@@ -253,16 +274,22 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(body.decision){
         const job=find(body.id)
         if(!job?.wait||job.wait.turn!==body.turn)return fail('이미 처리된 요청입니다.',409)
-        if(body.decision==='cancel'&&job.wait.kind==='shift'){
+        if(body.decision==='cancel'&&['shift','escalation'].includes(job.wait.kind)){
           queued.delete(job.id)
           db.prepare("UPDATE jobs SET waiting=NULL,error='예약 취소됨' WHERE id=?").run(job.id)
+          return send({id:job.id})
+        }
+        if(job.wait.kind==='escalation'&&body.decision==='continue'){
+          job.team[job.wait.index].needsPermission=false
+          db.prepare('UPDATE jobs SET team=?,waiting=NULL WHERE id=?').run(JSON.stringify(job.team),job.id)
+          void processJob(find(job.id))
           return send({id:job.id})
         }
         if(job.wait.kind!=='approval')return fail('승인 대기 상태를 확인하세요.',409)
         const lead=job.team.at(-1)
         if(body.decision==='approve'){
           lead.approvedAt=now()
-          db.prepare('UPDATE jobs SET team=?,output=?,waiting=NULL WHERE id=?').run(JSON.stringify(job.team),lead.text,job.id)
+          db.prepare('UPDATE jobs SET team=?,output=?,finished=?,waiting=NULL WHERE id=?').run(JSON.stringify(job.team),lead.text,lead.approvedAt,job.id)
         }else if(body.decision==='revise'&&typeof body.text==='string'&&body.text.trim()&&body.text.length<=1000){
           if(lead.model===driveModel&&body.driveConsent!==true)return fail('Drive 전송 동의를 확인하세요.')
           const {agent,profile,model}=lead
@@ -274,10 +301,14 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       }
       if(body.reply){
         const current=find(body.reply)
-        if(current?.team?.[0]?.phase==='plan'&&current.wait?.index===0&&['file','external'].includes(current.wait.kind)&&
-          (typeof body.text!=='string'||!distribute([...current.team],body.text)))
-          return fail('두 팀원의 번호와 업무를 요청에 표시된 JSON 형식으로 입력하세요.')
-        if(!respond(find(body.reply),body.turn,body.text,'직접 입력'))return fail('이미 처리된 단계이거나 입력이 올바르지 않습니다.',409)
+        if(!respond(current,body.turn,body.text,'직접 입력')){
+          if(current?.wait?.turn===body.turn&&['file','external'].includes(current?.wait?.kind)){
+            const phase=current.team[current.wait.index].phase
+            if(phase==='review')return fail(reviewError)
+            if(phase==='plan')return fail('두 팀원의 번호와 업무를 요청에 표시된 JSON 형식으로 입력하세요.')
+          }
+          return fail('이미 처리된 단계이거나 입력이 올바르지 않습니다.',409)
+        }
         return send({id:body.reply})
       }
       const job=body.resume?find(body.resume):body
@@ -289,6 +320,8 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(!body.resume&&body.mode==='office'&&!team)return fail('팀을 선택하세요.')
       if(team && !body.resume && (!validTeam(team)||![1,2,3].includes(body.rounds??1)))return fail('담당자 이름, 역할, 토론 횟수를 확인하세요.')
       const {project,input}=job
+      const priority=job.priority??0,due=job.due||null
+      if(![0,1,2].includes(priority)||due&&(typeof due!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(due)||!Number.isFinite(Date.parse(due))||new Date(due).toISOString().slice(0,10)!==due))return fail('마감일과 우선순위를 확인하세요.')
       const reviewer=team?team[0].model:job.reviewer
       const writer=team?team[2].model:job.writer
       if(![project,input,reviewer,writer].every(v=>typeof v==='string'&&v.trim())||project.length>40||input.length>2000)return fail('입력 길이를 확인하세요.')
@@ -308,8 +341,8 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       }else{
         let assignment=team?makePlan(team,body.mode==='debate',body.rounds??1,body.pause===true):null
         if(body.mode==='office')assignment=officeTeam(assignment)
-        db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device) VALUES(?,?,?,?,?,?,?,?)')
-          .run(id,project.trim(),input,reviewer,writer,Date.now(),JSON.stringify(assignment),device)
+        db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device,priority,due) VALUES(?,?,?,?,?,?,?,?,?,?)')
+          .run(id,project.trim(),input,reviewer,writer,now(),JSON.stringify(assignment),device,priority,due)
       }
       void processJob(find(id))
       send({id},202)

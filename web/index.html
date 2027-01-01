@@ -7,7 +7,7 @@
 <button id="inbox"><i data-i="review"></i>결재함 <span id="badge">0</span></button>
 <section><h4>프로젝트<button id="add" aria-label="프로젝트 추가"><i data-i="plus"></i></button></h4><div id="projects"></div></section>
 <section class="recent"><h4>최근 작업</h4><div id="history"></div></section>
-<div class="foot"><button id="shifts"><i data-i="settings"></i>근무 시간과 한도</button><button id="relay"><i data-i="review"></i>세 AI 협업 검증</button><button id="dots"><i data-i="review"></i>Dots 연결 테스트</button><button id="agents"><i data-i="pen"></i>에이전트 관리</button><button id="settings"><i data-i="settings"></i>연결 설정</button><small>AI Workspace　v0.5.1</small></div>
+<div class="foot"><button id="shifts"><i data-i="settings"></i>근무 시간과 한도</button><button id="relay"><i data-i="review"></i>세 AI 협업 검증</button><button id="dots"><i data-i="review"></i>Dots 연결 테스트</button><button id="agents"><i data-i="pen"></i>에이전트 관리</button><button id="settings"><i data-i="settings"></i>연결 설정</button><small>AI Workspace　v0.6</small></div>
 </aside>
 <main><header><button id="menu" aria-label="메뉴"><i data-i="menu"></i></button><i data-i="folder"></i><span id="crumb"></span><span class="sep">/</span><strong id="title">새 작업</strong><button id="status">연결 확인 중</button></header>
 <div class="wrap">
@@ -15,7 +15,8 @@
 <div id="compose">
 <div class="hero"><div class="label">AI WORKSPACE</div><h1>어떤 작업을 시작할까요?</h1><p id="subtitle"></p></div>
 <nav id="modes" aria-label="작업 방식"><button data-mode="basic">빠른 검토</button><button data-mode="office">팀장 위임</button><button data-mode="roles">역할 분담</button><button data-mode="debate">토론방</button></nav>
-<div id="office" hidden><strong>사장 · 주제 결정</strong> → 팀장 배분 → 팀원 실행 → 팀장 보고 → <strong>사장 · 최종 승인</strong></div>
+<div id="office" hidden>업무 배분 → 팀원 실행 → <strong>팀장 검토 · 재작업</strong> → 최종 보고 → 사장 승인<br>기본 6단계입니다. 업무별 자동 재작업 2회 이후에는 사장에게 추가 실행을 요청합니다.</div>
+<div class="planning"><label>우선순위<select id="priority"><option value="0">보통</option><option value="1">높음</option><option value="2">긴급</option></select></label><label>마감일<input type="date" id="due"></label></div>
 <div class="box"><textarea id="input" maxlength="2000" placeholder="작업을 요청하거나 다듬고 싶은 초안을 붙여넣으세요." aria-label="작업 요청"></textarea>
 <div class="bar"><span id="privacy"></span><small id="count">0 / 2,000</small><button id="run">작업 시작<i data-i="arrow"></i></button></div></div>
 <div class="examples"><button><i data-i="book"></i>학습 계획</button><button><i data-i="file"></i>문서 다듬기</button><button><i data-i="bulb"></i>아이디어 제안</button></div>

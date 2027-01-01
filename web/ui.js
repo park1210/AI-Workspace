@@ -98,7 +98,7 @@ function choose(next){
  input.placeholder=mode==='office'?'팀장에게 맡길 주제, 목표와 제약 조건을 적어 주세요.':'작업을 요청하거나 다듬고 싶은 초안을 붙여넣으세요.'
  $('subtitle').textContent=basic?'요청을 입력하면 검토와 작성을 나눠 진행해요.':debate?'세 명이 의견을 교환하고 진행자가 쟁점을 정리해요.':'팀장이 방향을 정하고 조사와 작성을 이어가요.'
  document.querySelectorAll('#modes button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===mode))
- if(mode==='office')$('subtitle').textContent='팀장이 두 팀원의 할 일과 순서를 정하고 결과를 모아 보고해요.'
+ if(mode==='office')$('subtitle').textContent='팀장이 업무를 배분하고 각 결과를 검토해요. 필요하면 재작업을 지시하고 통과한 결과만 모아 보고해요.'
  rows.forEach(({title,agent,model},i)=>{
   title.textContent=(debate?['진행 · 실행성','참여 · 기회','참여 · 위험']:roles)[i]
   if(mode==='office')title.textContent=i?'팀원 '+i+' · '+roles[i]:'팀장'
@@ -161,7 +161,7 @@ function render(){
  document.querySelector('.wrap').classList.toggle('wide',board)
  $('overview').classList.toggle('active',board&&dashboard.filter!=='approve')
  $('inbox').classList.toggle('active',board&&dashboard.filter==='approve')
- $('badge').textContent=jobs.filter(j=>j.wait?.kind==='approval').length
+ $('badge').textContent=jobs.filter(j=>['approval','escalation'].includes(j.wait?.kind)).length
  $('crumb').textContent=project
  $('projects').replaceChildren(...Array.from(projectNames,p=>{
   const b=button('',()=>navigate(p),!board&&project===p?'active':'')
@@ -191,6 +191,7 @@ function render(){
  const lines=team?team.map((s,i)=>[(i+1)+' · '+s.role+' / '+s.agent,s.source||s.model,s.text]):[['검토',job.reviewSource||r,review],['최종 결과',w,output]]
  lines.unshift(['내 요청','',text])
  view.replaceChildren(el('small',new Date(job.created).toLocaleString('ko-KR')),el('h2',office?'팀장 위임':debate?'토론방':team?'역할 분담':'작업 과정'))
+ view.append(el('small',['보통','높음','긴급'][job.priority||0]+' · '+(job.due?'마감 '+job.due:'마감일 없음')))
  for(const [index,[title,model,content]] of lines.entries()){
   const step=team?.[index-1]
   if(step?.note)view.append(el('article','내 의견 · '+step.note))
@@ -198,8 +199,13 @@ function render(){
   card.append(el('strong',title),el('small',model))
   if(step?.feedback)card.append(el('p','사장 수정 요청 · '+step.feedback,'duty'))
   if(step?.assignment)card.append(el('p','팀장 지시 · '+step.assignment,'duty'))
+  if(step?.instruction)card.append(el('p','재작업 '+step.attempt+'회차 · '+step.instruction,'return-note'))
+  if(step?.accepted===false)card.append(el('span','반려된 버전','pill issue'))
   if(step?.phase==='plan'&&content){
    for(const s of team.filter(s=>s.phase==='task'))card.append(el('p',s.agent+' · '+s.assignment,'duty'))
+  }else if(step?.decision){
+   const label={pass:'통과',redo:'재작업 요청',transfer:'다른 팀원에게 재배정'}[step.decision]
+   card.append(el('p',label+(step.assignee?' → '+step.assignee:'')+' · '+step.reason,step.decision==='pass'?'duty':'return-note'))
   }else if(content)card.append(el('p',content))
   else if(job.wait)showWait(card,job)
   else if(!error)card.append(el('p','생성 중…','pending'))
@@ -235,9 +241,11 @@ function render(){
  const tools=el('div','','bar')
  tools.append(button('요청 다시 편집',()=>{
   input.value=text
+  $('priority').value=job.priority||0
+  $('due').value=job.due||''
   $('device').value=job.device||'auto'
   if(team){
-   const original=office?[team[0],...team.filter(s=>s.slot).sort((a,b)=>a.slot-b.slot)]:team.slice(0,3)
+   const original=office?[team[0],...team.filter(s=>s.phase==='task').sort((a,b)=>a.slot-b.slot)]:team.slice(0,3)
    assign(original.map(s=>({...s,role:debate?null:s.phase==='plan'?'팀장':s.role})))
    $('rounds').value=debate?(team.length-4)/3:1
    $('pause').checked=team.some(s=>s.ask||s.note)
@@ -264,14 +272,14 @@ async function sync(){
  roster=staff
  jobs=latest
  jobs.forEach(j=>projectNames.add(j.project))
- if(changed)render()
+ if(changed||(board&&dashboard.day!==new Date().toLocaleDateString('sv-SE')))render()
 }
 async function submit(body){
  if(posting)return
  const team=body.team||jobs.find(j=>j.id===body.resume)?.team
  if(team?.some(s=>s.model===driveModel&&!s.text)){
   if(!status?.drive?.ready){$('error').textContent='연결 설정에서 Drive 동기화 폴더를 확인하고 새로고침하세요.';return}
-  if(!confirm('이 작업의 Drive 담당 단계마다 요청, 역할 지침, 이전 발언과 추가 의견을 Google Drive의 AI-Workspace-043 폴더에 자동 저장합니다. 연결한 앱도 읽을 수 있어요. 계속할까요?'))return
+  if(!confirm('이 작업의 Drive 담당 단계마다 요청, 역할 지침, 이전 발언과 추가 의견을 Google Drive의 AI-Workspace-043 폴더에 자동 저장합니다. 팀장 검토와 재배정 시 이전 결과 원문과 수정 지시도 포함되며 연결한 앱도 읽을 수 있어요. 계속할까요?'))return
   body.driveConsent=true
  }
  posting=true;update()
@@ -286,7 +294,7 @@ async function submit(body){
  finally{posting=false;update()}
 }
 $('run').onclick=()=>{
- const data={project,input:input.value.trim(),device:$('device').value,mode}
+ const data={project,input:input.value.trim(),device:$('device').value,mode,priority:Number($('priority').value),due:$('due').value}
  if(mode==='basic')Object.assign(data,{reviewer:reviewer.value,writer:writer.value})
  else Object.assign(data,{team:teamFields(),rounds:Number($('rounds').value),pause:$('pause').checked})
  if(data.reviewer==='Gemini'){
@@ -295,7 +303,8 @@ $('run').onclick=()=>{
  }
  submit(data)
 }
-$('new').onclick=()=>{input.value='';navigate(project);input.focus()}
+function newTask(p){input.value='';$('priority').value=0;$('due').value='';navigate(p);input.focus()}
+$('new').onclick=()=>newTask(project)
 $('overview').onclick=()=>dashboard.open('all')
 $('inbox').onclick=()=>dashboard.open('approve')
 input.oninput=reviewer.onchange=writer.onchange=update
@@ -406,7 +415,13 @@ async function poll(){
  setTimeout(poll,active()?800:jobs.some(j=>j.wait?.kind==='file')?1200:board?3000:5000)
 }
 $('rounds').onchange=update
-choose(mode);render();refresh().then(()=>{if(savedTeams.has(project))projectTeam()}).catch(()=>{$('status').textContent='연결 확인 필요'});poll()
+choose(mode);render()
+Promise.all([refresh(),api('/teams')]).then(([,teams])=>{
+ for(const [p,settings] of teams){projectNames.add(p);savedTeams.set(p,settings)}
+ if(savedTeams.has(project))projectTeam()
+ render()
+}).catch(()=>{$('status').textContent='연결 확인 필요'})
+poll()
 
 const draftReplies=new Map()
 function serviceLinks(box){
@@ -418,6 +433,13 @@ function serviceLinks(box){
 }
 function showWait(card,job){
  const {kind,turn,prompt}=job.wait
+ if(kind==='escalation'){
+  card.append(el('strong','사장 결정 필요 · 자동 재작업 한도 도달'),
+   el('p','팀장 지시대로 한 번 더 작업하고 재검토할까요? 통과되지 않은 결과는 최종 보고에 포함되지 않습니다.'),
+   button('재작업 1회 허용',()=>submit({decision:'continue',id:job.id,turn}),'primary'),
+   button('작업 중지',()=>{if(confirm('이 업무의 남은 단계를 중지할까요?'))submit({decision:'cancel',id:job.id,turn})},'secondary'))
+  return
+ }
  if(kind==='shift'){
   const {name,reason,next}=job.wait
   card.append(el('strong',name+' · '+reason),el('p','다음 확인 '+new Date(next).toLocaleString('ko-KR')),
@@ -462,6 +484,7 @@ function showWait(card,job){
      remaining>1&&seconds>=60?'반복 확인이 가능하면 이 작업 폴더만 '+seconds+'초 간격으로 최대 3회 더 확인하고 새 하위 폴더에도 같은 방식으로 답해 줘. 이미 답한 폴더는 건너뛰고 총 '+remaining+'건에 도달하면 중지해.':'이번 한 건만 처리해.'].join('\n')
    }
    if(job.team[index].phase==='plan')guide.value+='\n배분 배열은 JSON.stringify로 문자열로 변환해 text에 담아 줘.'
+   if(job.team[index].phase==='review')guide.value+='\n검토 결과 객체는 JSON.stringify로 문자열로 변환해 text에 담아 줘.'
    const copy=button(remote?'Drive 안내문 복사':'파일 안내문 복사',async()=>{
     try{await navigator.clipboard.writeText(guide.value);copy.textContent='복사 완료'}
     catch{guide.select();copy.textContent='Ctrl+C로 복사'}
@@ -509,10 +532,15 @@ function showWait(card,job){
  if(note)controls.append(button('건너뛰기',()=>reply('추가 의견 없음'),'secondary'))
  card.append(area,controls)
 }
-$('saveTeam').onclick=()=>{
- savedTeams.set(project,{members:teamFields(),mode,rounds:$('rounds').value,pause:$('pause').checked})
- localStorage.teams=JSON.stringify([...savedTeams])
- $('hint').textContent=project+' 팀을 이 브라우저에 저장했어요.'
+$('saveTeam').onclick=async()=>{
+ const p=project
+ const settings={members:teamFields(),mode,rounds:$('rounds').value,pause:$('pause').checked}
+ try{
+  await api('/teams',{project:p,...settings})
+  savedTeams.set(p,settings)
+  localStorage.teams=JSON.stringify([...savedTeams])
+  $('hint').textContent=p+' 팀을 이 PC에 저장했어요.'
+ }catch(e){$('error').textContent=e.message}
 }
 $('editTeam').onclick=$('agents').onclick=()=>{
  document.querySelector('aside').classList.remove('open')

@@ -184,6 +184,74 @@ test('Gemini workspace limit falls back locally without another external call',a
   assert.equal((await list()).filter(j=>j.reviewSource==='한도 대체 · qwen').length,1)
 })
 const plan=JSON.stringify([{member:2,task:'목차 구성'},{member:1,task:'근거 확인'}])
+const pass=JSON.stringify({decision:'pass',reason:'요건 충족'})
+test('file review survives restart and returns instructions to the original worker',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'review-'))
+  let server,base
+  const start=async()=>{
+    server=workspace({path:join(root,'office.sqlite')})
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    base='http://127.0.0.1:'+server.address().port
+  }
+  const close=()=>new Promise(r=>server.close(r))
+  t.after(async()=>{if(server.listening)await close();rmSync(root,{recursive:true,force:true})})
+  await start()
+  const post=body=>fetch(base+'/jobs',{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(body)})
+  const current=async()=> (await (await fetch(base+'/jobs')).json())[0]
+  const team=manualTeam.map((s,i)=>i?s:{...s,model:'파일 인계'})
+  const {id}=await (await post({...sample,team,mode:'office'})).json()
+  await post({reply:id,turn:(await current()).wait.turn,text:plan})
+  await post({reply:id,turn:(await current()).wait.turn,text:'시간 미정'})
+  const {file,wait}=await current()
+  assert.equal(wait.kind,'file')
+  await close()
+  const text=JSON.stringify({decision:'redo',reason:'시각을 확인하세요'})
+  writeFileSync(join(file.dir,'reply.json'),JSON.stringify({turn:wait.turn,text}))
+  await start()
+  const j=await current()
+  assert.equal(j.team[j.wait.index].phase,'rework')
+  assert.equal(j.team[j.wait.index].agent,'Dots')
+  assert.match(j.wait.prompt,/시각을 확인하세요/)
+})
+test('manager sends back, transfers, escalates and excludes rejected copies',async t=>{
+  const {post,list,base}=await harness(t)
+  const settings={project:sample.project,members:manualTeam,mode:'office',rounds:1}
+  const save=await fetch(base+'/teams',{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(settings)})
+  assert.equal(save.status,200)
+  assert.equal((await (await fetch(base+'/teams')).json())[0][1].members[2].agent,'Dots')
+  const data={...sample,team:manualTeam,mode:'office',priority:2,due:'2027-02-28'}
+  assert.equal((await post({...data,due:'2027-02-29'})).status,400)
+  const {id}=await (await post(data)).json()
+  const current=async()=> (await list())[0]
+  const reply=async text=>post({reply:id,turn:(await current()).wait.turn,text})
+  assert.equal((await current()).priority,2)
+  await reply(plan)
+  for(const decision of ['redo','transfer','redo']){
+    await reply('폐기할 원고')
+    assert.equal((await reply('통과')).status,400)
+    await reply(JSON.stringify({decision,reason:'시각 추가'}))
+    const j=await current()
+    if(j.wait.kind==='escalation')break
+    assert.match(j.wait.prompt,/시각 추가/)
+    assert.match(j.wait.prompt,/폐기할 원고/)
+    assert.equal(j.team[j.wait.index].agent,decision==='redo'?'Dots':'뮤즈')
+  }
+  const {wait,team}=await current()
+  assert.equal(wait.kind,'escalation')
+  assert.equal(team[wait.index].attempt,3)
+  assert.equal((await post({id,turn:wait.turn,decision:'approve'})).status,409)
+  await post({id,turn:wait.turn,decision:'continue'})
+  await reply('오후 3시')
+  await reply(pass)
+  assert.doesNotMatch((await current()).wait.prompt,/폐기할 원고/)
+  await reply('근거 확보')
+  await reply(pass)
+  assert.match((await current()).wait.prompt,/오후 3시/)
+  assert.doesNotMatch((await current()).wait.prompt,/폐기할 원고/)
+  await reply('최종안')
+  assert.equal((await current()).wait.kind,'approval')
+})
 test('office manager controls assignment order and only owner finalizes revised report',async t=>{
   const {post,list}=await harness(t)
   const {id}=await (await post({...sample,team:manualTeam,mode:'office'})).json()
@@ -194,8 +262,10 @@ test('office manager controls assignment order and only owner finalizes revised 
   assert.equal((await current()).team[1].agent,'Dots')
   assert.match((await current()).wait.prompt,/목차 구성/)
   await reply('초안')
+  await reply(pass)
   assert.match((await current()).wait.prompt,/초안/)
   await reply('검토 완료')
+  await reply(pass)
   assert.match((await current()).wait.prompt,/검토 완료/)
   await reply('보고서')
   const draft=await current()
@@ -259,7 +329,7 @@ test('office uses local structured plan and holds the report at quota until next
   let server,base
   async function start(){
     server=workspace({path:join(root,'shifts.db'),now:()=>clock,client:()=>({models:async()=>['qwen'],
-      generate:async (instruction,input,schema)=>{calls++;return schema?plan:'결과'+calls}})})
+      generate:async (instruction,input,schema)=>{calls++;return schema?.type==='array'?plan:schema?pass:'결과'+calls}})})
     server.listen(0,'127.0.0.1')
     await once(server,'listening')
     base='http://127.0.0.1:'+server.address().port
@@ -269,18 +339,18 @@ test('office uses local structured plan and holds the report at quota until next
   await start()
   const send=(path,data)=>fetch(base+path,{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(data)})
   const first=async(path='/jobs')=>(await (await fetch(base+path)).json())[0]
-  const config={name:'피클',start:'23:00',end:'06:00',limit:1,seconds:30}
+  const config={name:'피클',start:'23:00',end:'06:00',limit:3,seconds:30}
   assert.equal((await send('/shifts',[{...config,seconds:0}])).status,400)
   assert.equal((await send('/shifts',[config])).status,200)
   await send('/jobs',{...sample,team:members,mode:'office'})
-  assert.equal(calls,3)
+  assert.equal(calls,5)
   assert.equal((await first()).wait.kind,'shift')
-  assert.equal((await first('/shifts')).used,1)
+  assert.equal((await first('/shifts')).used,3)
   await close()
   clock+=6*60000
   await start()
   assert.equal((await first()).wait.kind,'approval')
-  assert.equal(calls,4)
+  assert.equal(calls,6)
   assert.equal((await first('/shifts')).used,1)
   clock=new Date(2026,1,3,6,0).getTime()
   await send('/shifts',[{...config,limit:0}])
