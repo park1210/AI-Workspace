@@ -23,6 +23,7 @@ import {dotsCheck} from './dots-check.mjs'
 import {shifts} from './shifts.mjs'
 import {officeTeam,officePrompt,evaluate,planSchema,reviewSchema} from './delegation.mjs'
 const reviewError='검토 결과에 decision(pass, redo, transfer)과 구체적인 reason이 필요합니다.'
+const validLimit=n=>Number.isInteger(n)&&n>=0&&n<=5
 const order=(a,b)=>(b.priority||0)-(a.priority||0)||(a.due||'9999-12-31').localeCompare(b.due||'9999-12-31')||a.created-b.created
 export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,device,record)=>ollama(fetch,name,device,record),cloud=localGemini,usage=geminiStatus}={}){
   const db=new DatabaseSync(path)
@@ -59,6 +60,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
   }
   const drive=driveInbox(dirname(path),drivePath)
   const trial=relay(db,drive,fileRoot)
+  const reviewTrial=relay(db,drive,fileRoot,now,true)
   const fileModes=[fileModel,driveModel]
   function checkFile(job){
     lastCheck.set(job.id,now())
@@ -79,6 +81,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
   }
   function scan(){
     trial.tick()
+    reviewTrial.tick()
     if(busy)return
     const ready=[...queued].filter(([,next])=>now()>=next).map(([id])=>find(id)).filter(Boolean).sort(order)
     for(const job of ready){
@@ -150,10 +153,11 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
           const handoff=!backup&&(step.model===external||fileModes.includes(step.model))
           if(!step.ask&&defer(job,i,backup?['Ollama']:handoff?[step.agent]:[step.agent,'Ollama']))return
           const prompt=step.ask?null:step.phase?officePrompt(job,i):turnPrompt(job,i)
+          if(!step.ask)step.startedAt=now()
           if(step.ask||handoff){
             const wait={index:i,turn:randomUUID(),kind:step.ask?'note':fileModes.includes(step.model)?'file':'external',
               prompt:step.ask?'':prompt.join('\n\n')}
-            db.prepare('UPDATE jobs SET waiting=? WHERE id=?').run(JSON.stringify(wait),job.id)
+            db.prepare('UPDATE jobs SET waiting=?,team=? WHERE id=?').run(JSON.stringify(wait),JSON.stringify(job.team),job.id)
             if(wait.kind==='file')checkFile({...job,wait})
             return
           }
@@ -213,9 +217,10 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(row=>({...unpack(row),file:files.get(row.id)})))
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
       if(req.method==='GET'&&url==='/relay')return send(trial.status())
+      if(req.method==='GET'&&url==='/review-check')return send(reviewTrial.status())
       if(req.method==='GET'&&url==='/shifts')return send(roster())
       if(req.method==='GET'&&url==='/teams')return send(db.prepare('SELECT * FROM project_teams').all().map(r=>[r.project,JSON.parse(r.settings)]))
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/review-check','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
@@ -223,10 +228,11 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
       if(url==='/teams'){
-        const {project,members,mode,rounds,pause}=body
+        const {project,members,mode,rounds,pause,reworkLimit=2}=body
+        if(!validLimit(reworkLimit))return fail('자동 재작업은 0~5회로 설정하세요.')
         if(typeof project!=='string'||!project.trim()||project.length>40||!validTeam(members)||
           !['office','roles','debate'].includes(mode)||![1,2,3].includes(Number(rounds)))return fail('팀 구성을 확인하세요.')
-        db.prepare('INSERT OR REPLACE INTO project_teams VALUES(?,?)').run(project,JSON.stringify({members:makePlan(members,false),mode,rounds:Number(rounds),pause:pause===true}))
+        db.prepare('INSERT OR REPLACE INTO project_teams VALUES(?,?)').run(project,JSON.stringify({members:makePlan(members,false),mode,rounds:Number(rounds),pause:pause===true,reworkLimit}))
         return send({saved:true})
       }
       if(url==='/shifts'){
@@ -240,8 +246,8 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
         scan()
         return send(roster())
       }
-      if(url==='/relay'){
-        const result=trial.act(body)
+      if(url==='/relay'||url==='/review-check'){
+        const result=(url==='/relay'?trial:reviewTrial).act(body)
         if(!result||result.error)return fail(result?.error||'검증 상태가 바뀌었어요. 다시 확인하세요.',409)
         return send(result)
       }
@@ -318,6 +324,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       if(!['auto','cpu'].includes(device))return fail('실행 장치를 확인하세요.')
       const team=job.team
       if(!body.resume&&body.mode==='office'&&!team)return fail('팀을 선택하세요.')
+      if(body.mode==='office'&&body.reworkLimit!==undefined&&!validLimit(body.reworkLimit))return fail('자동 재작업은 0~5회로 설정하세요.')
       if(team && !body.resume && (!validTeam(team)||![1,2,3].includes(body.rounds??1)))return fail('담당자 이름, 역할, 토론 횟수를 확인하세요.')
       const {project,input}=job
       const priority=job.priority??0,due=job.due||null
@@ -340,7 +347,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
         if(!db.prepare('UPDATE jobs SET error=NULL,device=? WHERE id=? AND error IS NOT NULL AND output IS NULL').run(device,id).changes)return fail('이미 처리한 요청입니다.')
       }else{
         let assignment=team?makePlan(team,body.mode==='debate',body.rounds??1,body.pause===true):null
-        if(body.mode==='office')assignment=officeTeam(assignment)
+        if(body.mode==='office')assignment=officeTeam(assignment,body.reworkLimit)
         db.prepare('INSERT INTO jobs(id,project,input,reviewer,writer,created,team,device,priority,due) VALUES(?,?,?,?,?,?,?,?,?,?)')
           .run(id,project.trim(),input,reviewer,writer,now(),JSON.stringify(assignment),device,priority,due)
       }

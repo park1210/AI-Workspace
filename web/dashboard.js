@@ -1,3 +1,46 @@
+// Only score submitted work against an actual review, keeping local substitutes separate.
+function performanceStats(tasks){
+ const people=new Map(),roles=new Map()
+ for(const j of tasks){
+  if(!j.team)continue
+  for(const [i,s] of j.team.entries()){
+   const model=s.source?.startsWith('한도 대체')?s.source:s.model
+   const key=JSON.stringify([s.agent,model])
+   if(!people.has(key))people.set(key,{name:s.agent,model,total:0,done:0,returns:0,graded:0,rework:0,
+    reviews:0,redo:0,transfer:0,rechecked:0,fixed:0,approved:0,seconds:0,timed:0})
+   const p=people.get(key)
+   p.total++
+   if(!s.text)continue
+   p.done++
+   const duration=s.startedAt!=null&&s.completedAt>=s.startedAt?(s.completedAt-s.startedAt)/1000:s.stat?.seconds
+   if(Number.isFinite(duration)){p.seconds+=duration;p.timed++}
+   if(s.phase==='rework')p.rework++
+   if(s.approvedAt)p.approved++
+   if(s.phase==='review'&&s.decision){
+    p.reviews++
+    if(s.decision==='redo')p.redo++
+    if(s.decision==='transfer')p.transfer++
+    if(j.team[i-1]?.phase==='rework'){p.rechecked++;if(s.decision==='pass')p.fixed++}
+   }
+   if(typeof s.accepted!=='boolean')continue
+   p.graded++
+   if(!s.accepted)p.returns++
+   if(s.phase!=='task')continue
+   if(!roles.has(s.role))roles.set(s.role,new Map())
+   const pool=roles.get(s.role)
+   if(!pool.has(key))pool.set(key,{name:p.name,model,passed:0,count:0})
+   const row=pool.get(key)
+   row.count++
+   if(s.accepted)row.passed++
+  }
+ }
+ const picks=[...roles].map(([role,pool])=>{
+  const best=[...pool.values()].filter(r=>r.count>=3&&r.passed>0).sort((a,b)=>b.passed/b.count-a.passed/a.count||b.count-a.count)[0]
+  return {role,best}
+ })
+ return {people:[...people.values()],picks}
+}
+
 const dashboard={
  filter:'all',scope:'',page:0,mode:'list',
  open(filter){
@@ -62,7 +105,7 @@ const dashboard={
    metrics.append(item)
   }
   const modes=el('div','','dash-tabs view-modes')
-  for(const [id,label] of [['list','업무 목록'],['kanban','칸반 보드'],['daily','일일 업무 보고']]){
+  for(const [id,label] of [['list','업무 목록'],['kanban','칸반 보드'],['daily','일일 업무 보고'],['stats','AI 업무 평가']]){
    const b=button(label,()=>{this.mode=id;pick('all')},this.mode===id?'active':'')
    b.setAttribute('aria-pressed',this.mode===id)
    modes.append(b)
@@ -155,7 +198,37 @@ const dashboard={
    item.append(el('small',j.project),el('strong',j.input),el('small',brief(j)),el('small',due(j),'substitute'))
    return item
   }
-  if(this.mode==='kanban'){
+  if(this.mode==='stats'){
+   const {people,picks}=performanceStats(tasks)
+   const rates=card(),leads=card(),suggest=card()
+   const pct=(a,b)=>b?Math.round(100*a/b)+'% ('+a+'/'+b+')':'기록 없음'
+   rates.append(heading('담당자별 처리 현황'),el('small',labels[this.filter]+' 업무 · 단계 완료율은 배정된 단계 중 답변을 받은 비율입니다. 반려율은 검토된 제출본 중 재작업·재배정 비율입니다.'))
+   leads.append(heading('팀장 검토 결과'))
+   suggest.append(heading('직책별 추천'),el('small','같은 직책에서 첫 제출 3건 이상을 검토받고 1건 이상 통과한 후보 중 첫 통과율이 가장 높은 담당자를 추천합니다.'))
+   for(const p of people){
+    const row=el('div','','score-row')
+    row.append(el('strong',p.name+' · '+p.model))
+    const grid=el('div','','score-grid')
+    for(const [label,value] of [['단계 완료율',pct(p.done,p.total)],['반려율',pct(p.returns,p.graded)],['재작업 제출',p.rework+'건'],['평균 처리 시간',p.timed?(p.seconds/p.timed).toFixed(1)+'초 · '+p.timed+'건':'기록 없음']]){
+     const item=el('div','')
+     item.append(el('small',label),el('strong',value));grid.append(item)
+    }
+    row.append(grid);rates.append(row)
+    if(p.reviews){
+     const lead=el('div','','score-row')
+     lead.append(el('strong',p.name+' · '+p.model),el('p','검토 '+p.reviews+'건 · 재작업 지시 '+p.redo+'건 · 재배정 '+p.transfer+'건'),
+      el('small','수정본 통과율 '+pct(p.fixed,p.rechecked)+' · 사장 승인 보고 '+p.approved+'건'))
+     leads.append(lead)
+    }
+   }
+   if(!people.length)rates.append(el('p','팀 작업을 시작하면 집계됩니다.','dash-empty'))
+   if(!people.some(p=>p.reviews))leads.append(el('p','팀장 검토 기록이 없습니다.','dash-empty'))
+   for(const {role,best} of picks)suggest.append(el('p',role+' · '+(best?best.name+' / '+best.model+' · '+pct(best.passed,best.count):'추천 기준 미충족'),'score-row'))
+   if(!picks.length)suggest.append(el('p','첫 제출 검토 기록이 없습니다.','dash-empty'))
+   rates.append(el('small','측정 가능한 단계만 평균에 포함합니다. 외부 인계는 답변 대기 시간을 포함하며 직접 입력도 해당 배정으로 집계합니다. 별도 연결 검증은 제외됩니다.'))
+   left.replaceChildren(rates);right.replaceChildren(leads,suggest)
+   panel.replaceChildren(top,metrics,modes,grid)
+  }else if(this.mode==='kanban'){
    const lanes=el('div','','lanes')
    const lane=j=>['done','approve','issue'].includes(state(j))?state(j):j.wait?.kind==='shift'?'queue':
     step(j)?.phase==='review'?'review':step(j)?.phase==='rework'?'redo':'work'

@@ -2,9 +2,9 @@ export const planSchema={type:'array',minItems:2,maxItems:2,items:{
   type:'object',properties:{member:{type:'integer',enum:[1,2]},task:{type:'string',minLength:1,maxLength:600}},
   required:['member','task'],additionalProperties:false
 }}
-export function officeTeam(members){
+export function officeTeam(members,reworkLimit=2){
   const [lead,a,b]=members
-  return [{...lead,phase:'plan',role:'팀장 · 업무 배분',checks:true}, {...a,phase:'task',slot:1},
+  return [{...lead,phase:'plan',role:'팀장 · 업무 배분',checks:true,reworkLimit}, {...a,phase:'task',slot:1},
     {...b,phase:'task',slot:2},{...lead,phase:'report',role:'팀장 · 최종 보고'}]
 }
 
@@ -39,7 +39,7 @@ export function evaluate(team,index,text){
     const {agent,role,model,profile}=team.find(s=>s.slot===slot&&s.phase==='task')
     const attempt=(worker.attempt||0)+1
     const retry={agent,role,model,profile,slot,attempt,phase:'rework',assignment:worker.assignment,
-      instruction:step.reason,needsPermission:attempt>2}
+      instruction:step.reason,needsPermission:attempt>(team[0].reworkLimit??2)}
     step.assignee=agent
     team.splice(index+1,0,retry,reviewFor(team[0],retry))
   }

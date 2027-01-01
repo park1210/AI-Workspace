@@ -1,4 +1,9 @@
 #overview{margin-top:14px}
+.score-row{padding:15px 0;border-top:1px solid #e1ebe6;margin-top:12px;overflow-wrap:anywhere}
+.score-row p{margin:6px 0}
+.score-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));gap:10px;margin-top:10px}
+.score-grid>div{background:#f1f7f4;padding:10px;border-radius:10px;color:#0d6558}
+#reworkLimit{appearance:auto;background:white;border:1px solid #cadfd6;border-radius:7px;padding:4px 8px}
 .planning{display:flex;gap:16px;flex-wrap:wrap;margin:14px 0}
 .planning label{display:flex;align-items:center;gap:8px;color:#43655c;font-size:14px}
 .planning select,.planning input{appearance:auto;font:inherit;color:#163e34;border:1px solid #cdded8;background:white;border-radius:9px;padding:7px 10px;width:auto}

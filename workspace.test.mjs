@@ -10,6 +10,51 @@ import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {relay} from './collaboration-check.mjs'
 import {driveInbox} from './drive-handoff.mjs'
+import {runInNewContext} from 'node:vm'
+
+test('dashboard separates substitutes, counts return and recheck, recommends after three originals',()=>{
+  const stats=runInNewContext(readFileSync(new URL('./web/dashboard.js',import.meta.url),'utf8')+'\nperformanceStats')
+  const worker={agent:'피클',model:'파일 인계',role:'작성',phase:'task',text:'공지',accepted:true,startedAt:1000,completedAt:4000}
+  const review={agent:'뮤즈',model:'qwen',phase:'review',decision:'pass',text:'통과'}
+  const jobs=[{team:[{...worker,accepted:false},{...review,decision:'redo'},{...worker,phase:'rework'},review]},
+    {team:[worker,review]},{team:[{...worker,source:'한도 대체 · qwen'},review]}]
+  assert.equal(stats(jobs).picks[0].best,undefined)
+  const {people,picks}=stats([...jobs,{team:[worker,review]}])
+  assert.equal(picks[0].best.passed,2)
+  assert.equal(people.length,3)
+  const [p,m]=people
+  assert.deepEqual([p.done,p.returns,p.graded,p.rework,p.seconds],[4,1,4,1,12])
+  assert.deepEqual([m.reviews,m.redo,m.fixed,m.rechecked],[5,1,1,1])
+})
+
+test('review drill validates five real file formats, restart, delivery boundaries and isolation',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'drill-'))
+  const mount=mkdtempSync(join(tmpdir(),'drill-drive-'))
+  const db=new DatabaseSync(':memory:')
+  t.after(()=>{db.close();for(const path of [dir,mount])rmSync(path,{recursive:true,force:true})})
+  for(const path of [dir,mount])for(const agent of ['pickle','muse'])
+    writeFileSync(join(path,agent+'-check-043.txt'),'123456 123 456')
+  const open=(review=true)=>relay(db,driveInbox(dir,mount),join(dir,'local'),Date.now,review)
+  const check=open()
+  const {id,team}=check.act({action:'prepare'})
+  check.act({action:'start',id})
+  const values=['금요일 도서관 초안',JSON.stringify({decision:'redo',reason:'시간 추가'}),'금요일 오후 3시 도서관',JSON.stringify({decision:'pass',reason:'충족'}),'확인 완료 금요일 오후 3시 도서관']
+  for(const [i,s] of team.entries()){
+    const root=i===4?s.folder:join(mount,...s.folder.split('/').slice(1))
+    const {turn,prompt}=JSON.parse(readFileSync(join(root,'request.json'),'utf8'))
+    if(i===2)assert.match(prompt,/시간 추가/)
+    if(i===4)assert.doesNotMatch(prompt,/초안/)
+    const code=JSON.parse(prompt).작성규칙.match(/\d{6}/)[0]
+    const reply=body=>{
+      writeFileSync(join(root,'reply.json'),JSON.stringify({turn,text:code+' '+body}))
+      const next=open();next.tick();return next.status()
+    }
+    assert.equal(reply('불완전').index,i)
+    assert.equal(reply(values[i]).index,i+1)
+  }
+  assert.equal(open().status().state,'complete')
+  assert.equal(open(false).status().state,'idle')
+})
 
 test('relay prepares empty folders, checks fresh replies, preserves context, records intervention and expires',t=>{
   const dir=mkdtempSync(join(tmpdir(),'relay-'))
@@ -185,6 +230,52 @@ test('Gemini workspace limit falls back locally without another external call',a
 })
 const plan=JSON.stringify([{member:2,task:'목차 구성'},{member:1,task:'근거 확인'}])
 const pass=JSON.stringify({decision:'pass',reason:'요건 충족'})
+test('office file flow hands rejected Drive draft back, then shares only the correction with Dots',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'office-mixed-'))
+  const drivePath=mkdtempSync(join(dir,'mount-'))
+  for(const path of [dir,drivePath])for(const agent of ['pickle','muse'])
+    writeFileSync(join(path,agent+'-check-043.txt'),'123456 123 456')
+  const server=workspace({path:join(dir,'db.sqlite'),drivePath})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(async()=>{await new Promise(r=>server.close(r));rmSync(dir,{recursive:true,force:true})})
+  const origin='http://127.0.0.1:'+server.address().port
+  const team=['뮤즈','피클','Dots'].map((agent,i)=>({agent,model:i===2?'파일 인계':'Drive 인계'}))
+  const post=body=>fetch(origin+'/jobs',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(body)})
+  const get=async()=> (await (await fetch(origin+'/jobs')).json())[0]
+  const data={...sample,mode:'office',team,driveConsent:true,reworkLimit:1}
+  const {id}=await (await post(data)).json()
+  const replies=[JSON.stringify([{member:1,task:'공지'},{member:2,task:'최종 확인'}]),'폐기된 초안',
+    JSON.stringify({decision:'redo',reason:'시각 추가'}),'오후 3시',pass,'확인 완료',pass,'최종본']
+  for(const [i,text] of replies.entries()){
+    const {file,wait,team:steps}=await get()
+    assert.equal(wait.index,i)
+    assert.equal(steps[i].agent,['뮤즈','피클','뮤즈','피클','뮤즈','Dots','뮤즈','뮤즈'][i])
+    assert.equal(file.dir.startsWith(drivePath),i!==5)
+    if(i===3)assert.match(wait.prompt,/시각 추가/)
+    if(i===5||i===7){
+      assert.match(wait.prompt,/오후 3시/)
+      assert.doesNotMatch(wait.prompt,/폐기된 초안/)
+    }
+    writeFileSync(join(file.dir,'reply.json'),JSON.stringify({turn:wait.turn,text}))
+    for(let n=0;n<45&&(await get()).wait.turn===wait.turn;n++)await new Promise(r=>setTimeout(r,100))
+  }
+  const j=await get()
+  assert.equal(j.wait.kind,'approval')
+  assert.equal(j.output,null)
+  assert.ok(j.team.every(s=>s.completedAt>=s.startedAt))
+  await post({id,turn:j.wait.turn,decision:'approve'})
+  assert.equal((await get()).output,'최종본')
+})
+test('zero automatic retries requires owner permission on the first rejection',async t=>{
+  const {post,list}=await harness(t)
+  const data={...sample,team:manualTeam,mode:'office',reworkLimit:0}
+  for(const reworkLimit of [-1,6,0.5,'1',null])assert.equal((await post({...data,reworkLimit})).status,400)
+  const {id}=await (await post(data)).json()
+  for(const text of [plan,'초안',JSON.stringify({decision:'redo',reason:'시간 추가'})])
+    await post({reply:id,turn:(await list())[0].wait.turn,text})
+  assert.equal((await list())[0].wait.kind,'escalation')
+})
 test('file review survives restart and returns instructions to the original worker',async t=>{
   const root=mkdtempSync(join(tmpdir(),'review-'))
   let server,base
