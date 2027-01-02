@@ -13,6 +13,7 @@ import {driveInbox} from './drive-handoff.mjs'
 import {runInNewContext} from 'node:vm'
 import {watch} from './drive-watch.mjs'
 import {desks} from './drive-desk.mjs'
+import {autonomous} from './autonomous.mjs'
 
 function sandboxDrive(t){
   const dir=mkdtempSync(join(tmpdir(),'drive-watch-'))
@@ -23,6 +24,105 @@ function sandboxDrive(t){
     writeFileSync(join(path,agent+'-check-043.txt'),'123456 123 456')
   return {dir,mount,db,drive:driveInbox(dir,mount)}
 }
+
+test('autonomous handoff requires all eight file turns and a separate owner decision across restarts',t=>{
+  const {dir,mount,db,drive}=sandboxDrive(t)
+  let now=10000
+  const open=()=>autonomous(db,drive,join(dir,'test'),()=>now)
+  let trial=open()
+  assert.equal(trial.act({action:'prepare'}),null)
+  const {id,boxes}=trial.act({action:'prepare',consent:true})
+  assert.equal(trial.act({id:'wrong',action:'start'}),null)
+  trial.act({id,action:'start'})
+  const final='금요일 오후 3시 도서관에서 무료 AI 모임을 엽니다.'
+  const answers=[JSON.stringify([{member:1,task:'공지'},{member:2,task:'점검'}]),
+    '금요일 도서관 무료 AI 모임 초안입니다.',JSON.stringify({decision:'redo',reason:'오후 3시를 보완하세요'}),
+    final,pass,'확인 완료 '+final,pass,final]
+  for(const [i,answer] of answers.entries()){
+    trial=open()
+    trial.tick()
+    const r=trial.status(),s=r.team[i]
+    assert.equal(r.index,i)
+    assert.equal(s.agent,['뮤즈','피클','뮤즈','피클','뮤즈','Dots','뮤즈','뮤즈'][i])
+    assert.equal(trial.act({id,action:'approve'}),null)
+    const path=boxes.find(b=>b.agent===s.agent).path
+    const folder=join(s.agent==='Dots'?path:join(mount,...path.split('/').slice(1)),s.turn)
+    const {turn,prompt}=JSON.parse(readFileSync(join(folder,'request.json'),'utf8'))
+    if(i===3)assert.match(prompt,/보완하세요/)
+    if(i===5||i===7)assert.doesNotMatch(prompt,/초안입니다/)
+    const reply=(text,token=turn)=>{
+      writeFileSync(join(folder,'reply.json'),JSON.stringify({turn:token,text}))
+      trial.tick()
+    }
+    if(i===0){
+      now+=420000;trial.tick()
+      assert.equal(trial.status().delayed,true)
+      reply(answer,'stale')
+      assert.equal(trial.status().index,0)
+    }
+    if(i===2){
+      reply(pass)
+      assert.equal(trial.status().index,2)
+      assert.equal(trial.status().team.length,6)
+    }
+    now+=300000
+    reply(answer)
+    assert.equal(trial.status().index,i+1)
+  }
+  assert.equal(open().status().state,'approval')
+  assert.equal(trial.act({id,action:'confirm'}).confirmed,true)
+  assert.equal(trial.act({id,action:'manual',agent:'Dots'}).confirmed,false)
+  assert.equal(trial.act({id,action:'confirm'}),null)
+  assert.equal(trial.act({id,action:'approve'}).state,'approved')
+  assert.equal(trial.act({id,action:'approve'}),null)
+})
+
+test('stopping or timing out a drill prevents later delivery',t=>{
+  const {dir,db,drive}=sandboxDrive(t)
+  let now=10
+  const trial=autonomous(db,drive,join(dir,'test'),()=>now)
+  const prepare=()=>trial.act({action:'prepare',consent:true}).id
+  const first=prepare()
+  trial.act({action:'stop',id:first})
+  assert.equal(trial.act({action:'start',id:first}),null)
+  const id=prepare()
+  trial.act({action:'start',id})
+  now+=65*60000
+  trial.tick()
+  assert.equal(trial.status().state,'expired')
+  assert.equal(trial.status().team[1].turn,undefined)
+})
+
+test('Dots desk is PC-only, survives delayed replies and isolates Drive',async t=>{
+  const {dir,mount}=sandboxDrive(t)
+  let now=1000
+  const server=workspace({path:join(dir,'jobs.db'),drivePath:mount,now:()=>now})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const origin='http://127.0.0.1:'+server.address().port
+  const send=(path,data)=>fetch(origin+path,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(data)})
+  const get=async()=> (await (await fetch(origin+'/jobs')).json())[0]
+  try{
+    const project='PC',agent='Dots'
+    const open=(minutes,checks)=>send('/desks',{action:'open',agent,project,minutes,checks})
+    assert.equal((await open(5,2)).status,409)
+    assert.equal((await open(30,3)).status,409)
+    const [desk]=await (await open(30,2)).json()
+    assert.equal(desk.box,join(dir,'handoffs','dots',desk.id))
+    const team=[{agent,model:'파일 인계'},{agent:'피클',model:'외부 인계'},{agent:'뮤즈',model:'외부 인계'}]
+    await send('/jobs',{project,input:'검증',team,desks:[desk.id]})
+    const j=await get()
+    assert.equal(j.file.dir,join(desk.box,j.wait.turn))
+    assert.equal(existsSync(join(mount,'dots')),false)
+    now+=31*60000
+    assert.equal((await get()).file.delay,0)
+    now+=60000
+    assert.equal((await get()).file.delay,32)
+    writeFileSync(join(j.file.dir,'reply.json'),JSON.stringify({turn:j.wait.turn,text:'점검'}))
+    for(let i=0;i<35&&(await get()).wait.index===0;i++)await new Promise(r=>setTimeout(r,100))
+    assert.equal((await get()).wait.index,1)
+  }finally{await new Promise(r=>server.close(r))}
+})
 
 test('watch publishes unseen challenges on different ticks, restores, checks digits and keeps agents independent',t=>{
   const {db,drive,mount}=sandboxDrive(t)

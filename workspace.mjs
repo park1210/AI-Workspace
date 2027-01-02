@@ -8,6 +8,7 @@ import {fileModel,exchange} from './file-handoff.mjs'
 import {driveInbox,driveModel} from './drive-handoff.mjs'
 import {relay} from './collaboration-check.mjs'
 import {watch} from './drive-watch.mjs'
+import {autonomous} from './autonomous.mjs'
 import {desks} from './drive-desk.mjs'
 import {execFile} from 'node:child_process'
 import {geminiStatus,localGemini} from './gemini.mjs'
@@ -62,7 +63,8 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
   }
   const drive=driveInbox(dirname(path),drivePath)
   const detection=watch(db,drive,now)
-  const inbox=desks(db,drive,now)
+  const drill=autonomous(db,drive,resolve(fileRoot,'autonomous'),now)
+  const inbox=desks(db,drive,now,fileRoot)
   const trial=relay(db,drive,fileRoot)
   const reviewTrial=relay(db,drive,fileRoot,now,true)
   const fileModes=[fileModel,driveModel]
@@ -79,8 +81,8 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       job.wait=next
     }
     const result=model===driveModel?drive.transfer(job):exchange(fileRoot,job)
-    if(model===driveModel&&result.dir&&!job.wait.published){
-      const next={...job.wait,published:true}
+    if((model===driveModel||job.wait.desk)&&result.dir&&!job.wait.published){
+      const next={...job.wait,published:true,publishedAt:now()}
       const saved=db.prepare('UPDATE jobs SET waiting=? WHERE id=? AND waiting=?')
         .run(JSON.stringify(next),job.id,JSON.stringify(job.wait))
       if(!saved.changes)return
@@ -93,6 +95,7 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
       status.error=job.team[job.wait.index].phase==='review'?reviewError:'팀장 배분 형식을 확인하세요. 서로 다른 팀원 번호 1, 2와 업무가 필요합니다.'
   }
   function scan(){
+    drill.tick()
     detection.tick()
     trial.tick()
     reviewTrial.tick()
@@ -122,6 +125,15 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
   const unpack=j=>j && ({...j,wait:JSON.parse(j.waiting),waiting:undefined,team:JSON.parse(j.team),metrics:JSON.parse(j.metrics)||[]})
   let busy=false
   const find=id=>unpack(db.prepare('SELECT * FROM jobs WHERE id=?').get(id))
+  function publicJob(row){
+    const job=unpack(row),wait=job.wait
+    const file=files.get(job.id)
+    if(wait?.kind!=='file')return job
+    const started=wait.publishedAt??job.team[wait.index].startedAt
+    const threshold=Math.max((wait.interval||5)+2,Math.ceil((file?.seconds||1)/60)+2)
+    const elapsed=Math.floor((now()-started)/60000)
+    return {...job,file:{...file,delay:elapsed>=threshold?elapsed:0}}
+  }
   function respond(job,turn,text,source){
     if(!job?.wait||!['external','file','note'].includes(job.wait.kind)||job.wait.turn!==turn||typeof text!=='string'||!text.trim()||
       text.length>(job.wait.kind==='note'?400:6000))return false
@@ -171,7 +183,10 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
           if(step.ask||handoff){
             const wait={index:i,turn:randomUUID(),kind:step.ask?'note':fileModes.includes(step.model)?'file':'external',
               prompt:step.ask?'':prompt.join('\n\n')}
-            if(handoff)wait.desk=inbox.route(job,step)
+            if(handoff){
+              wait.desk=inbox.route(job,step)
+              if(wait.desk)wait.interval=inbox.active().find(d=>d.id===wait.desk)?.minutes
+            }
             db.prepare('UPDATE jobs SET waiting=?,team=? WHERE id=?').run(JSON.stringify(wait),JSON.stringify(job.team),job.id)
             if(wait.kind==='file')checkFile({...job,wait})
             return
@@ -229,21 +244,26 @@ export function workspace({path=':memory:',drivePath,now=Date.now,client=(name,d
         const running=await client().running?.().catch(()=>[])
         return send({models,gemini:usage(),running:running||[],drive:drive.status()})
       }
-      if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(row=>({...unpack(row),file:files.get(row.id)})))
+      if(req.method==='GET' && url==='/jobs')return send(db.prepare('SELECT * FROM jobs ORDER BY created DESC').all().map(publicJob))
       if(req.method==='GET' && url==='/dots-check')return send(probe.status())
       if(req.method==='GET'&&url==='/relay')return send(trial.status())
       if(req.method==='GET'&&url==='/review-check')return send(reviewTrial.status())
       if(req.method==='GET'&&url==='/watch')return send(detection.status())
+      if(req.method==='GET'&&url==='/autonomous')return send(drill.status())
       if(req.method==='GET'&&url==='/desks')return send(inbox.active())
       if(req.method==='GET'&&url==='/shifts')return send(roster())
       if(req.method==='GET'&&url==='/teams')return send(db.prepare('SELECT * FROM project_teams').all().map(r=>[r.project,JSON.parse(r.settings)]))
-      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/review-check','/watch','/desks','/snapshot','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
+      if(req.method!=='POST'||!['/jobs','/ticket','/turn','/dots-check','/dots-check/turn','/drive-check','/relay','/review-check','/watch','/autonomous','/desks','/snapshot','/shifts','/teams'].includes(url))return fail('찾을 수 없습니다.',404)
       const localClient=url==='/turn'||url==='/dots-check/turn'
       if((localClient?!!req.headers.origin:req.headers.origin!=='http://'+host) || req.headers['content-type']?.split(';')[0].trim()!=='application/json')return fail('접근 거부',403)
       let raw=''
       req.setEncoding('utf8')
       for await(const chunk of req){raw+=chunk;if(raw.length>16000)return fail('입력이 너무 깁니다.',413)}
       const body=JSON.parse(raw)
+      if(url==='/autonomous'){
+        const result=drill.act(body)
+        return result?send(result):fail('검증 단계, 동의 및 Drive 연결 상태를 확인하세요.',409)
+      }
       if(url==='/snapshot'){
         if(body.driveConsent!==true)return fail('Drive 저장 동의가 필요합니다.')
         const jobs=db.prepare('SELECT id,output IS NOT NULL AS output,error IS NOT NULL AS error,waiting FROM jobs')

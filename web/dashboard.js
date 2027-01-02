@@ -57,7 +57,7 @@ const dashboard={
  draw(){
   const panel=$('dashboard')
   const labels={all:'전체',live:'진행 중',wait:'대기 중',approve:'결재 대기',done:'완료',issue:'확인 필요'}
-  const state=j=>j.output?'done':j.error||j.file?.error?'issue':['approval','escalation'].includes(j.wait?.kind)?'approve':j.wait?'wait':'live'
+  const state=j=>j.output?'done':j.error||j.file?.error||j.file?.delay?'issue':['approval','escalation'].includes(j.wait?.kind)?'approve':j.wait?'wait':'live'
   const today=new Date().toLocaleDateString('sv-SE')
   this.day=today
   const day=t=>t?new Date(t).toLocaleDateString('sv-SE'):''
@@ -67,7 +67,7 @@ const dashboard={
   const actor=j=>step(j)?.agent||(!j.review&&j.reviewer==='Gemini'?'Gemini':'Ollama')
   const brief=j=>{
    const s=state(j)
-   if(s==='issue')return j.error||j.file.error
+   if(s==='issue')return j.error||j.file.error||actor(j)+' · 응답 지연 '+j.file.delay+'분'
    if(j.wait?.kind==='escalation')return '사장 결정 필요 · 추가 재작업'
    if(s==='approve')return j.team.at(-1).agent+' · 보고서 검토'
    if(j.wait?.kind==='shift')return j.wait.name+' · '+j.wait.reason+' · '+new Date(j.wait.next).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
@@ -192,6 +192,16 @@ const dashboard={
    chart.append(people);org.append(chart)
   }else org.append(el('p','팀을 지정하고 프로젝트 팀 저장을 눌러 주세요.','dash-empty'))
   const drivePanel=card()
+  const trial=drillStatus
+  const summary={idle:'시작 전',ready:'최초 안내 대기',running:'진행 중',approval:'검증 보고서 승인 대기',approved:'승인 완료',expired:'기한 종료',stopped:'중지'}
+  drivePanel.append(heading('무인 협업',button('검증 상세',()=>$('autonomous').click(),'secondary')))
+  const activeStep=trial.team?.[trial.index]
+  drivePanel.append(el('p',summary[trial.state]+' · '+(trial.index||0)+' / 8'+(trial.state==='running'?' · '+activeStep.agent+' '+activeStep.role:''),'duty'))
+  if(trial.delayed||activeStep?.error)drivePanel.append(el('p',activeStep?.error||'응답 지연 · 예약과 동기화를 확인하세요.','return-note'))
+  if(trial.manual?.length)drivePanel.append(el('small','수동 개입 · '+trial.manual.join(', ')))
+  if(trial.confirmed)drivePanel.append(el('small','최초 안내 이후 추가 지시 없음 · 사용자 확인'))
+  const dotsDesk=inboxes.find(d=>d.agent==='Dots')
+  if(dotsDesk)drivePanel.append(el('p','Dots · PC 수신함 '+new Date(dotsDesk.expires).toLocaleString('ko-KR')+'까지'))
   drivePanel.append(heading('Drive 자동 확인',button('검증 보기',()=>$('watch').click(),'secondary')))
   for(const r of watchRows){
    const row=el('div','','desk-row')

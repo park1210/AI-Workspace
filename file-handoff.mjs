@@ -17,7 +17,8 @@ export function validFile(stat,drive){
 }
 export function exchange(root,job,drive=false){
   const parts=[folder(job.team[job.wait.index].agent)]
-  if(drive)parts.push(job.wait.desk||job.id)
+  if(job.wait.desk)parts.push(job.wait.desk)
+  else if(drive)parts.push(job.id)
   const result=exchangeFiles(root,job,parts,drive)
   return {...result,box:parts.join('/')}
 }
@@ -40,8 +41,8 @@ function exchangeFiles(root,job,parts,drive){
   const request=JSON.stringify({turn,agent,role,prompt},null,2)
   let dir=resolve(root)
   try{
-    const published=drive&&job.wait.published
-    const missing={error:'Drive 요청이 사라졌어요. 동기화 상태를 확인하거나 원본을 복원하세요. 자동 재전송은 하지 않습니다.'}
+    const published=(drive||job.wait.desk)&&job.wait.published
+    const missing={error:(drive?'Drive':'PC')+' 요청이 사라졌어요. 동기화 상태를 확인하거나 원본을 복원하세요. 자동 재전송은 하지 않습니다.'}
     if(!drive)mkdirSync(dir,{recursive:true})
     if(!lstatSync(dir).isDirectory())throw Error()
     for(const part of [...parts,turn]){
